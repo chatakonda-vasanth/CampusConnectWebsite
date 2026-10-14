@@ -1,0 +1,10 @@
+{
+  "description": "Connects students, faculty, and club volunteers to share events and announcements, fostering community engagement and effective communication on campus.",
+  "robots": {
+    "index": false
+  },
+  "accessibility": {
+    "addBypassLinks": false,
+    "ignoreReducedMotion": false
+  }
+}
