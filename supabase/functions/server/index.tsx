@@ -7,6 +7,7 @@ import * as kv from "./kv_store.tsx";
 const app = new Hono();
 const route = "/make-server-706caf0e";
 const attachmentBucket = "make-706caf0e-attachments";
+const serviceName = "CampusConnect API";
 type PortalRole = "student" | "faculty" | "volunteer";
 type Profile = {
   id: string;
@@ -72,10 +73,14 @@ async function withSignedHero(post: any) {
   return { ...post, heroImage: error ? "" : data.signedUrl };
 }
 
-app.get(`${route}/health`, (c) => c.json({ status: "ok" }));
+app.get(`${route}/health`, (c) => c.json({ status: "ok", service: serviceName }));
 
 app.post(`${route}/auth/register`, async (c) => {
   try {
+    const clientAddress = c.req.header("x-forwarded-for") ?? "unknown";
+    if (!await enforceRateLimit(`register:${clientAddress}`, 5, 60 * 60 * 1000)) {
+      return errorResponse(c, "Too many registration attempts. Please try again later.", 429);
+    }
     const body = await c.req.json();
     const name = String(body.name ?? "").trim();
     const rollNumber = String(body.rollNumber ?? "").trim().toUpperCase();
@@ -93,11 +98,10 @@ app.post(`${route}/auth/register`, async (c) => {
     if (await kv.get(`identity:student:${email}`) || await kv.get(`roll:${rollNumber}`)) {
       return errorResponse(c, "An account already exists for this email address or roll number.", 409);
     }
-    const { data, error } = await admin().auth.admin.createUser({
+    const { data, error } = await publicClient().auth.signUp({
       email,
       password,
-      email_confirm: true,
-      user_metadata: { name, role: "student" },
+      options: { data: { name, role: "student" } },
     });
     if (error || !data.user) return errorResponse(c, error?.message ?? "Unable to create student account.");
     const profile: Profile = { id: data.user.id, role: "student", name, email, identifier: email, rollNumber, section, year, branch };
@@ -224,6 +228,9 @@ app.put(`${route}/posts/:id`, async (c) => {
   const profile = await getAuthenticatedProfile(c);
   if (!profile) return errorResponse(c, "Unauthorized.", 401);
   if (profile.role === "student") return errorResponse(c, "Students cannot publish posts.", 403);
+  if (!await enforceRateLimit(`post-write:${profile.id}`, 30, 60 * 60 * 1000)) {
+    return errorResponse(c, "Too many post updates. Please try again later.", 429);
+  }
   const id = c.req.param("id");
   const existingPost = await kv.get(`post:${id}`);
   if (existingPost && existingPost.authorId !== profile.id) {
@@ -235,6 +242,10 @@ app.put(`${route}/posts/:id`, async (c) => {
   const sections = Array.isArray(body.sections) ? body.sections.map(String) : [];
   if (!title || !description || sections.length === 0) {
     return errorResponse(c, "A title, description, and at least one section are required.");
+  }
+  const allowedSections = new Set(["Official", "Academics", "Clubs", "Sports", "Beyond Campus"]);
+  if (title.length > 200 || description.length > 10_000 || sections.length > 5 || sections.some((section) => !allowedSections.has(section))) {
+    return errorResponse(c, "Post content exceeds the allowed limits or contains an invalid section.");
   }
   const post = {
     id,
@@ -289,6 +300,9 @@ app.post(`${route}/uploads`, async (c) => {
   const profile = await getAuthenticatedProfile(c);
   if (!profile) return errorResponse(c, "Unauthorized.", 401);
   if (profile.role === "student") return errorResponse(c, "Students cannot upload post attachments.", 403);
+  if (!await enforceRateLimit(`upload:${profile.id}`, 20, 60 * 60 * 1000)) {
+    return errorResponse(c, "Too many uploads. Please try again later.", 429);
+  }
   const form = await c.req.formData();
   const files = form.getAll("files").filter((item): item is File => item instanceof File);
   if (files.length === 0) return errorResponse(c, "Choose at least one file to upload.");
@@ -330,8 +344,12 @@ app.post(`${route}/section-change-requests`, async (c) => {
   const profile = await getAuthenticatedProfile(c);
   if (!profile) return errorResponse(c, "Unauthorized.", 401);
   if (profile.role !== "student") return errorResponse(c, "Only students can request a section change.", 403);
+  if (!await enforceRateLimit(`section-request:${profile.id}`, 5, 24 * 60 * 60 * 1000)) {
+    return errorResponse(c, "You have submitted too many section-change requests today.", 429);
+  }
   const body = await c.req.json();
   const requestedSection = String(body.requestedSection ?? "").toUpperCase();
+  const reason = String(body.reason ?? "").trim();
   if (!["A", "B", "C", "D", "E"].includes(requestedSection) || requestedSection === profile.section) {
     return errorResponse(c, "Choose a different valid section.");
   }
@@ -341,7 +359,7 @@ app.post(`${route}/section-change-requests`, async (c) => {
     studentName: profile.name,
     currentSection: profile.section ?? "",
     requestedSection,
-    reason: String(body.reason ?? "").trim(),
+    reason: reason.slice(0, 2_000),
     status: "pending",
     readAt: null,
     createdAt: new Date().toISOString(),

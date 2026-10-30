@@ -1509,7 +1509,7 @@ function AuthPortal({ onAuthenticated, theme, onThemeChange }: { onAuthenticated
               <div className="mt-7 rounded-2xl border border-emerald-200 bg-emerald-50 p-5">
                 <div className="grid size-10 place-items-center rounded-full bg-emerald-600 text-white"><Icon name="check" /></div>
                 <p className="mt-4 font-extrabold text-navy">Registration received</p>
-                <p className="mt-1 text-sm leading-relaxed text-muted">Your student profile has been created. Sign in with your email address and password to continue.</p>
+                <p className="mt-1 text-sm leading-relaxed text-muted">Your student profile has been created. Check your email to verify the account, then sign in to continue.</p>
                 <AppButton onClick={() => { setRegistered(false); setStudentMode("login"); setLoginIdentifier(registrationEmail); }} className="mt-5 flex w-full items-center justify-center gap-2 rounded-xl bg-brand py-3 text-sm font-bold text-white hover:bg-brand-dark">Continue to sign in <Icon name="arrow" className="size-4" /></AppButton>
               </div>
             ) : (
