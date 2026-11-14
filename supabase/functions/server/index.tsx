@@ -8,6 +8,7 @@ const app = new Hono();
 const route = "/make-server-706caf0e";
 const attachmentBucket = "make-706caf0e-attachments";
 const serviceName = "CampusConnect API";
+const groupFinderParents = new Set(["Ideate Group", "Hackathon Group", "Project Group", "Study Group"]);
 type PortalRole = "student" | "faculty" | "volunteer";
 type Profile = {
   id: string;
@@ -19,6 +20,31 @@ type Profile = {
   section?: string;
   year?: string;
   branch?: string;
+  bio?: string;
+  mobile?: string;
+  personalEmail?: string;
+  githubUrl?: string;
+  linkedinUrl?: string;
+  technicalSkills?: string[];
+  interests?: string[];
+  domains?: string[];
+  currentProjects?: string[];
+  pastProjects?: string[];
+  teammateProjects?: string[];
+  hackathons?: string[];
+  certifications?: string[];
+  awards?: string[];
+  clubs?: string[];
+  volunteerClubs?: string[];
+  registeredEvents?: string[];
+  attendedEvents?: string[];
+  profileVisibility?: "campus" | "private";
+  profileNotifications?: boolean;
+  photoPath?: string;
+  photoUrl?: string;
+  resumePath?: string;
+  resumeUrl?: string;
+  resumeName?: string;
 };
 
 const admin = () => createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
@@ -71,6 +97,20 @@ async function withSignedHero(post: any) {
   if (!post.heroPath) return post;
   const { data, error } = await admin().storage.from(attachmentBucket).createSignedUrl(post.heroPath, 60 * 60);
   return { ...post, heroImage: error ? "" : data.signedUrl };
+}
+
+async function withSignedProfile(profile: Profile) {
+  const signedProfile = { ...profile, photoUrl: "", resumeUrl: "" };
+  const storage = admin().storage.from(attachmentBucket);
+  if (profile.photoPath) {
+    const { data } = await storage.createSignedUrl(profile.photoPath, 60 * 60);
+    signedProfile.photoUrl = data?.signedUrl ?? "";
+  }
+  if (profile.resumePath) {
+    const { data } = await storage.createSignedUrl(profile.resumePath, 60 * 60);
+    signedProfile.resumeUrl = data?.signedUrl ?? "";
+  }
+  return signedProfile;
 }
 
 app.get(`${route}/health`, (c) => c.json({ status: "ok", service: serviceName }));
@@ -156,7 +196,7 @@ app.post(`${route}/auth/login`, async (c) => {
       );
     }
     if (!profile || profile.role !== role) return errorResponse(c, "This account cannot access the selected portal.", 403);
-    return c.json({ profile, accessToken: data.session.access_token, refreshToken: data.session.refresh_token });
+    return c.json({ profile: await withSignedProfile(profile), accessToken: data.session.access_token, refreshToken: data.session.refresh_token });
   } catch (error) {
     console.log("Login error:", error);
     return errorResponse(c, "Unable to sign in.", 500);
@@ -214,7 +254,239 @@ app.post(`${route}/auth/refresh`, async (c) => {
 
 app.get(`${route}/auth/me`, async (c) => {
   const profile = await getAuthenticatedProfile(c);
-  return profile ? c.json({ profile }) : errorResponse(c, "Unauthorized.", 401);
+  return profile ? c.json({ profile: await withSignedProfile(profile) }) : errorResponse(c, "Unauthorized.", 401);
+});
+
+app.put(`${route}/auth/profile`, async (c) => {
+  try {
+    const profile = await getAuthenticatedProfile(c);
+    if (!profile) return errorResponse(c, "Unauthorized.", 401);
+    if (profile.role !== "student") return errorResponse(c, "Only students can update this profile.", 403);
+    const body = await c.req.json();
+    const name = String(body.name ?? "").trim();
+    const year = String(body.year ?? "").trim();
+    const branch = String(body.branch ?? "").trim().toUpperCase();
+    const bio = String(body.bio ?? "").trim();
+    const mobile = String(body.mobile ?? "").trim();
+    const personalEmail = String(body.personalEmail ?? "").trim().toLowerCase();
+    const githubUrl = String(body.githubUrl ?? "").trim();
+    const linkedinUrl = String(body.linkedinUrl ?? "").trim();
+    const profileVisibility = body.profileVisibility === "private" ? "private" : "campus";
+    const profileNotifications = body.profileNotifications !== false;
+    const cleanList = (value: unknown, limit: number) => Array.isArray(value)
+      ? [...new Set(value.map((item) => String(item).trim().slice(0, 160)).filter(Boolean))].slice(0, limit)
+      : [];
+    if (!name || name.length > 100
+      || !["1st year", "2nd year", "3rd year", "4th year"].includes(year)
+      || !["CSE", "CSM", "ECE", "EEE", "CIVIL", "MECHANICAL"].includes(branch)) {
+      return errorResponse(c, "Enter a valid name, academic year, and department.");
+    }
+    if (mobile && !/^\+?[0-9\s()-]{7,20}$/.test(mobile)) {
+      return errorResponse(c, "Enter a valid mobile number.");
+    }
+    if (personalEmail && (personalEmail.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(personalEmail))) {
+      return errorResponse(c, "Enter a valid personal email address.");
+    }
+    if (bio.length > 500) return errorResponse(c, "Keep your bio under 500 characters.");
+    const isAllowedProfileUrl = (value: string, hostname: string) => {
+      if (!value) return true;
+      if (value.length > 300) return false;
+      try {
+        const url = new URL(value);
+        return url.protocol === "https:" && (url.hostname === hostname || url.hostname.endsWith(`.${hostname}`));
+      } catch {
+        return false;
+      }
+    };
+    if (!isAllowedProfileUrl(githubUrl, "github.com") || !isAllowedProfileUrl(linkedinUrl, "linkedin.com")) {
+      return errorResponse(c, "Enter valid HTTPS GitHub and LinkedIn profile links.");
+    }
+    const updatedProfile: Profile = {
+      ...profile,
+      name,
+      year,
+      branch,
+      bio,
+      mobile,
+      personalEmail,
+      githubUrl,
+      linkedinUrl,
+      technicalSkills: cleanList(body.technicalSkills, 30),
+      interests: cleanList(body.interests, 30),
+      domains: cleanList(body.domains, 30),
+      currentProjects: cleanList(body.currentProjects, 20),
+      pastProjects: cleanList(body.pastProjects, 30),
+      teammateProjects: cleanList(body.teammateProjects, 20),
+      hackathons: cleanList(body.hackathons, 30),
+      certifications: cleanList(body.certifications, 30),
+      awards: cleanList(body.awards, 30),
+      clubs: cleanList(body.clubs, 20),
+      volunteerClubs: cleanList(body.volunteerClubs, 20),
+      registeredEvents: cleanList(body.registeredEvents, 50),
+      attendedEvents: cleanList(body.attendedEvents, 100),
+      profileVisibility,
+      profileNotifications,
+    };
+    const { error } = await admin().auth.admin.updateUserById(profile.id, {
+      user_metadata: { name, role: profile.role },
+    });
+    if (error) return errorResponse(c, error.message, 400);
+    await kv.set(`profile:${profile.id}`, updatedProfile);
+    return c.json({ profile: await withSignedProfile(updatedProfile) });
+  } catch (error) {
+    console.log("Profile update error:", error);
+    return errorResponse(c, "Unable to update your profile.", 500);
+  }
+});
+
+app.post(`${route}/auth/profile/assets/:kind`, async (c) => {
+  try {
+    const profile = await getAuthenticatedProfile(c);
+    if (!profile) return errorResponse(c, "Unauthorized.", 401);
+    if (profile.role !== "student") return errorResponse(c, "Only students can update profile files.", 403);
+    const kind = c.req.param("kind");
+    if (kind !== "photo" && kind !== "resume") return errorResponse(c, "Choose a valid profile file type.");
+    const form = await c.req.formData();
+    const file = form.get("file");
+    if (!(file instanceof File)) return errorResponse(c, "Choose a file to upload.");
+    const isPhoto = kind === "photo";
+    const allowedTypes = isPhoto
+      ? new Set(["image/jpeg", "image/png", "image/webp"])
+      : new Set(["application/pdf", "application/msword", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"]);
+    const maxSize = isPhoto ? 5 * 1024 * 1024 : 10 * 1024 * 1024;
+    if (!allowedTypes.has(file.type) || file.size > maxSize) {
+      return errorResponse(c, isPhoto
+        ? "Upload a JPG, PNG, or WebP photo no larger than 5 MB."
+        : "Upload a PDF, DOC, or DOCX resume no larger than 10 MB.");
+    }
+    const client = admin();
+    const { error: bucketError } = await client.storage.createBucket(attachmentBucket, { public: false });
+    if (bucketError && !bucketError.message.toLowerCase().includes("already exists")) {
+      return errorResponse(c, bucketError.message, 500);
+    }
+    const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, "-");
+    const path = `profiles/${profile.id}/${kind}-${crypto.randomUUID()}-${safeName}`;
+    const { error: uploadError } = await client.storage.from(attachmentBucket).upload(path, file, {
+      contentType: file.type,
+      upsert: false,
+    });
+    if (uploadError) return errorResponse(c, uploadError.message, 500);
+    const previousPath = isPhoto ? profile.photoPath : profile.resumePath;
+    if (previousPath) {
+      const { error: removeError } = await client.storage.from(attachmentBucket).remove([previousPath]);
+      if (removeError) console.log("Profile asset cleanup error:", removeError);
+    }
+    const updatedProfile: Profile = isPhoto
+      ? { ...profile, photoPath: path }
+      : { ...profile, resumePath: path, resumeName: file.name };
+    await kv.set(`profile:${profile.id}`, updatedProfile);
+    return c.json({ profile: await withSignedProfile(updatedProfile) }, 201);
+  } catch (error) {
+    console.log("Profile asset upload error:", error);
+    return errorResponse(c, "Unable to upload this profile file.", 500);
+  }
+});
+
+app.get(`${route}/group-finder/subgroups`, async (c) => {
+  const profile = await getAuthenticatedProfile(c);
+  if (!profile) return errorResponse(c, "Unauthorized.", 401);
+  if (profile.role !== "student") return errorResponse(c, "Only students can access Group Finder.", 403);
+  const parentGroup = String(c.req.query("parent") ?? "").trim();
+  if (!groupFinderParents.has(parentGroup)) return errorResponse(c, "Choose a valid parent group.");
+  const subgroups = (await kv.getByPrefix("group-subgroup:"))
+    .filter((subgroup) => subgroup.parentGroup === parentGroup)
+    .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+  return c.json({ subgroups });
+});
+
+app.post(`${route}/group-finder/subgroups`, async (c) => {
+  try {
+    const profile = await getAuthenticatedProfile(c);
+    if (!profile) return errorResponse(c, "Unauthorized.", 401);
+    if (profile.role !== "student") return errorResponse(c, "Only students can create Group Finder teams.", 403);
+    if (!await enforceRateLimit(`group-create:${profile.id}`, 20, 24 * 60 * 60 * 1000)) {
+      return errorResponse(c, "You have created too many teams today. Please try again later.", 429);
+    }
+    const body = await c.req.json();
+    const parentGroup = String(body.parentGroup ?? "").trim();
+    const teamName = String(body.teamName ?? "").trim();
+    const teamLeadName = String(body.teamLeadName ?? "").trim();
+    const requirements = String(body.requirements ?? "").trim();
+    const size = Number(body.size);
+    const remarks = String(body.remarks ?? "").trim();
+    if (!groupFinderParents.has(parentGroup)) return errorResponse(c, "Choose a valid parent group.");
+    if (!teamName || teamName.length > 100 || !teamLeadName || teamLeadName.length > 100) {
+      return errorResponse(c, "Enter a valid team name and team lead name.");
+    }
+    if (!requirements || requirements.length > 1_000) {
+      return errorResponse(c, "Describe the team requirements in 1,000 characters or fewer.");
+    }
+    if (!Number.isInteger(size) || size < 2 || size > 50) {
+      return errorResponse(c, "Team size must be between 2 and 50.");
+    }
+    if (remarks.length > 1_000) return errorResponse(c, "Keep remarks under 1,000 characters.");
+    const subgroup = {
+      id: crypto.randomUUID(),
+      parentGroup,
+      teamName,
+      teamLeadName,
+      requirements,
+      size,
+      remarks,
+      creatorId: profile.id,
+      createdAt: new Date().toISOString(),
+    };
+    await kv.set(`group-subgroup:${subgroup.id}`, subgroup);
+    return c.json({ subgroup }, 201);
+  } catch (error) {
+    console.log("Group Finder team creation error:", error);
+    return errorResponse(c, "Unable to create this team.", 500);
+  }
+});
+
+app.get(`${route}/group-finder/join-requests`, async (c) => {
+  const profile = await getAuthenticatedProfile(c);
+  if (!profile) return errorResponse(c, "Unauthorized.", 401);
+  if (profile.role !== "student") return errorResponse(c, "Only students can access Group Finder requests.", 403);
+  const requests = (await kv.getByPrefix("group-join-request:"))
+    .filter((request) => request.teamLeaderId === profile.id)
+    .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+  return c.json({ requests });
+});
+
+app.post(`${route}/group-finder/subgroups/:id/join-requests`, async (c) => {
+  try {
+    const profile = await getAuthenticatedProfile(c);
+    if (!profile) return errorResponse(c, "Unauthorized.", 401);
+    if (profile.role !== "student") return errorResponse(c, "Only students can request to join teams.", 403);
+    const subgroup = await kv.get(`group-subgroup:${c.req.param("id")}`);
+    if (!subgroup) return errorResponse(c, "This team could not be found.", 404);
+    if (subgroup.creatorId === profile.id) return errorResponse(c, "You already lead this team.");
+    const existingRequests = await kv.getByPrefix("group-join-request:");
+    const duplicate = existingRequests.find((request) =>
+      request.subgroupId === subgroup.id
+      && request.requesterId === profile.id
+      && request.status === "pending"
+    );
+    if (duplicate) return c.json({ joinRequest: duplicate });
+    const joinRequest = {
+      id: crypto.randomUUID(),
+      subgroupId: subgroup.id,
+      parentGroup: subgroup.parentGroup,
+      teamName: subgroup.teamName,
+      teamLeaderId: subgroup.creatorId,
+      requesterId: profile.id,
+      requesterName: profile.name,
+      requesterEmail: profile.email,
+      status: "pending",
+      createdAt: new Date().toISOString(),
+    };
+    await kv.set(`group-join-request:${joinRequest.id}`, joinRequest);
+    return c.json({ joinRequest }, 201);
+  } catch (error) {
+    console.log("Group join request error:", error);
+    return errorResponse(c, "Unable to send this join request.", 500);
+  }
 });
 
 app.get(`${route}/posts`, async (c) => {
@@ -243,7 +515,7 @@ app.put(`${route}/posts/:id`, async (c) => {
   if (!title || !description || sections.length === 0) {
     return errorResponse(c, "A title, description, and at least one section are required.");
   }
-  const allowedSections = new Set(["Official", "Academics", "Clubs", "Sports", "Beyond Campus"]);
+  const allowedSections = new Set(["Official", "Clubs", "Sports", "Beyond Campus"]);
   if (title.length > 200 || description.length > 10_000 || sections.length > 5 || sections.some((section) => !allowedSections.has(section))) {
     return errorResponse(c, "Post content exceeds the allowed limits or contains an invalid section.");
   }

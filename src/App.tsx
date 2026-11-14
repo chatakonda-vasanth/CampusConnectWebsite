@@ -1,21 +1,24 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   completePasswordReset,
-  createSectionChangeRequest,
+  createGroupFinderSubgroup,
   deletePost,
+  getGroupJoinRequests,
+  getGroupFinderSubgroups,
   getPosts,
-  getSectionChangeRequests,
   login,
   logout,
-  markSectionChangeRequestsRead,
   registerStudent,
   requestPasswordReset,
+  requestToJoinGroup,
   restoreProfile,
   savePost,
   subscribeToBackendChanges,
-  updateSectionChangeRequest,
+  updateStudentProfile,
   uploadAttachments,
+  uploadProfileAsset,
   type PortalRole,
+  type StudentProfileUpdate,
   type UserProfile,
 } from "./api";
 
@@ -48,6 +51,17 @@ type IconName =
   | "moon"
   | "edit";
 
+
+type ProfileSection =
+  | "Overview"
+  | "Contact"
+  | "Skills"
+  | "Projects"
+  | "Resume"
+  | "Achievements"
+  | "My Clubs"
+  | "My Activity"
+  | "Settings";
 function Icon({ name, className = "size-5" }: { name: IconName; className?: string }) {
   const paths: Record<IconName, ReactNode> = {
     home: <><path d="m3 10 9-7 9 7" /><path d="M5 9v11h14V9" /><path d="M9 20v-6h6v6" /></>,
@@ -92,14 +106,16 @@ function AppButton({
   onClick,
   label,
   type = "button",
+  disabled = false,
 }: {
   children: ReactNode;
   className?: string;
   onClick?: () => void;
   label?: string;
   type?: "button" | "submit";
+  disabled?: boolean;
 }) {
-  return <button type={type} onClick={onClick} aria-label={label} className={`cursor-pointer transition-all duration-200 ease-out active:scale-[0.98] ${className}`}>{children}</button>;
+  return <button type={type} onClick={onClick} aria-label={label} disabled={disabled} className={`cursor-pointer transition-all duration-200 ease-out active:scale-[0.98] ${className}`}>{children}</button>;
 }
 
 function LinkifiedText({ text }: { text: string }) {
@@ -152,7 +168,6 @@ function inferClubFromContent(text: string) {
 function inferPostSections(text: string, role: PortalRole, detectedClub: string) {
   const normalizedText = text.toLowerCase();
   const sectionKeywords: Record<string, string[]> = {
-    Academics: ["academic", "class", "course", "exam", "lecture", "semester", "syllabus", "assignment", "faculty", "department", "workshop"],
     Sports: ["sport", "tournament", "match", "cricket", "football", "basketball", "volleyball", "athletic", "trial", "team selection"],
     "Beyond Campus": ["internship", "scholarship", "competition", "hackathon", "career", "placement", "job", "off-campus", "industry", "external opportunity"],
     Clubs: ["club", "society", "chapter", "student community", "member meetup", "open mic", "coding challenge"],
@@ -227,6 +242,43 @@ function MultiSelect({
   );
 }
 
+function ProfileListEditor({
+  label,
+  value,
+  onChange,
+  placeholder,
+}: {
+  label: string;
+  value: string[];
+  onChange: (value: string[]) => void;
+  placeholder: string;
+}) {
+  return (
+    <label className="sm:col-span-2">
+      <span className="mb-2 block text-xs font-bold text-ink">{label}</span>
+      <textarea
+        value={value.join("\n")}
+        onChange={(event) => onChange(event.target.value.split(/\r?\n/).map((item) => item.trim()).filter(Boolean))}
+        rows={3}
+        placeholder={placeholder}
+        className="w-full resize-y rounded-xl border border-line bg-panel px-4 py-3 text-sm outline-none focus:border-brand focus:ring-2 focus:ring-brand/10"
+      />
+      <span className="mt-1 block text-[10px] font-semibold text-muted">Enter one item per line.</span>
+    </label>
+  );
+}
+
+function ProfileTagList({ items, empty }: { items: string[]; empty: string }) {
+  if (items.length === 0) return <p className="mt-5 text-xs font-bold text-muted">{empty}</p>;
+  return (
+    <div className="mt-5 flex flex-wrap gap-2">
+      {items.map((item) => (
+        <span key={item} className="rounded-full bg-brand-soft px-3 py-1.5 text-xs font-bold text-brand">{item}</span>
+      ))}
+    </div>
+  );
+}
+
 type Theme = "default" | "light" | "dark";
 
 const themes: { value: Theme; label: string; icon: IconName }[] = [
@@ -257,16 +309,29 @@ type SharedPost = {
   heroPath?: string;
 };
 
-type SectionChangeRequest = {
+type FinderSubgroup = {
   id: string;
-  studentId?: string;
-  studentName: string;
-  currentSection: string;
-  requestedSection: string;
-  reason: string;
-  status?: "pending" | "approved" | "declined";
-  createdAt?: string;
-  readAt?: string | null;
+  parentGroup: string;
+  teamName: string;
+  teamLeadName: string;
+  requirements: string;
+  size: number;
+  remarks: string;
+  creatorId: string;
+  createdAt: string;
+};
+
+type GroupJoinRequest = {
+  id: string;
+  subgroupId: string;
+  parentGroup: string;
+  teamName: string;
+  teamLeaderId: string;
+  requesterId: string;
+  requesterName: string;
+  requesterEmail: string;
+  status: "pending";
+  createdAt: string;
 };
 
 const campusClubs = [
@@ -306,10 +371,12 @@ function Dashboard({
   sharedPosts,
   onSavePost,
   onDeletePost,
-  sectionChangeRequests,
-  onSubmitSectionChangeRequest,
-  onUpdateSectionChangeRequest,
-  onMarkSectionChangeRequestsRead,
+  onGetFinderSubgroups,
+  onCreateFinderSubgroup,
+  onRequestToJoinGroup,
+  onGetGroupJoinRequests,
+  onUpdateProfile,
+  onUploadProfileAsset,
 }: {
   role: PortalRole;
   profile: UserProfile;
@@ -319,10 +386,19 @@ function Dashboard({
   sharedPosts: SharedPost[];
   onSavePost: (post: SharedPost, attachments: File[]) => Promise<SharedPost>;
   onDeletePost: (post: SharedPost) => Promise<void>;
-  sectionChangeRequests: SectionChangeRequest[];
-  onSubmitSectionChangeRequest: (requestedSection: string, reason: string) => Promise<SectionChangeRequest>;
-  onUpdateSectionChangeRequest: (id: string, status: "approved" | "declined") => Promise<void>;
-  onMarkSectionChangeRequestsRead: () => Promise<void>;
+  onGetFinderSubgroups: (parentGroup: string) => Promise<FinderSubgroup[]>;
+  onCreateFinderSubgroup: (input: {
+    parentGroup: string;
+    teamName: string;
+    teamLeadName: string;
+    requirements: string;
+    size: number;
+    remarks: string;
+  }) => Promise<FinderSubgroup>;
+  onRequestToJoinGroup: (subgroup: FinderSubgroup) => Promise<GroupJoinRequest>;
+  onGetGroupJoinRequests: () => Promise<GroupJoinRequest[]>;
+  onUpdateProfile: (input: StudentProfileUpdate) => Promise<UserProfile>;
+  onUploadProfileAsset: (kind: "photo" | "resume", file: File) => Promise<UserProfile>;
 }) {
   const [activeNav, setActiveNav] = useState("All");
   const [dismissedNoticeId, setDismissedNoticeId] = useState<string | null>(null);
@@ -336,26 +412,377 @@ function Dashboard({
   const [selectedBranches, setSelectedBranches] = useState<string[]>([]);
   const [selectedClassSections, setSelectedClassSections] = useState<string[]>([]);
   const [publishedPost, setPublishedPost] = useState("");
-  const [sectionRequestOpen, setSectionRequestOpen] = useState(false);
   const [mobileNav, setMobileNav] = useState(false);
   const [query, setQuery] = useState("");
   const [sectionHistory, setSectionHistory] = useState<string[]>([]);
   const [selectedClub, setSelectedClub] = useState<string | null>(null);
+  const [selectedFinderGroup, setSelectedFinderGroup] = useState<string | null>(null);
+  const [finderSubgroups, setFinderSubgroups] = useState<FinderSubgroup[]>([]);
+  const [finderGroupLoading, setFinderGroupLoading] = useState(false);
+  const [finderGroupError, setFinderGroupError] = useState("");
+  const [savedFinderSubgroups, setSavedFinderSubgroups] = useState<FinderSubgroup[]>(() => {
+    try {
+      const stored = localStorage.getItem(`campusconnect-saved-groups:${profile.id}`);
+      return stored ? JSON.parse(stored) as FinderSubgroup[] : [];
+    } catch {
+      return [];
+    }
+  });
+  const [requestedSubgroupIds, setRequestedSubgroupIds] = useState<Set<string>>(new Set());
+  const [groupJoinRequests, setGroupJoinRequests] = useState<GroupJoinRequest[]>([]);
+  const [sendingJoinRequestId, setSendingJoinRequestId] = useState<string | null>(null);
+  const [teamName, setTeamName] = useState("");
+  const [teamLeadName, setTeamLeadName] = useState(profile.name);
+  const [teamRequirements, setTeamRequirements] = useState("");
+  const [teamSize, setTeamSize] = useState("4");
+  const [teamRemarks, setTeamRemarks] = useState("");
+  const [creatingSubgroup, setCreatingSubgroup] = useState(false);
+  const [subgroupModalOpen, setSubgroupModalOpen] = useState(false);
   const [selectedSharedPost, setSelectedSharedPost] = useState<SharedPost | null>(null);
   const [editingPostId, setEditingPostId] = useState<string | null>(null);
   const [notificationOpen, setNotificationOpen] = useState(false);
-  const [requestedSection, setRequestedSection] = useState("");
-  const [sectionChangeReason, setSectionChangeReason] = useState("");
   const [composerError, setComposerError] = useState("");
   const [savingPost, setSavingPost] = useState(false);
-  const [sectionRequestError, setSectionRequestError] = useState("");
+  const [profileName, setProfileName] = useState(profile.name)
+  const [profileYear, setProfileYear] = useState(profile.year ?? "1st year")
+  const [profileBranch, setProfileBranch] = useState(profile.branch ?? "CSE")
+  const [profileBio, setProfileBio] = useState(profile.bio ?? "")
+  const [profileMobile, setProfileMobile] = useState(profile.mobile ?? "")
+  const [profilePersonalEmail, setProfilePersonalEmail] = useState(profile.personalEmail ?? "")
+  const [profileGithubUrl, setProfileGithubUrl] = useState(
+    profile.githubUrl ?? "",
+  )
+  const [profileLinkedinUrl, setProfileLinkedinUrl] = useState(
+    profile.linkedinUrl ?? "",
+  )
+  const [profileError, setProfileError] = useState("")
+  const [savingProfile, setSavingProfile] = useState(false)
+  const [editingProfileSection, setEditingProfileSection] = useState<ProfileSection | null>(null)
+  const [activeProfileSection, setActiveProfileSection] =
+    useState<ProfileSection>("Overview")
+  const [profilePhoto, setProfilePhoto] = useState("")
+  const [profileVisibility, setProfileVisibility] =
+    useState<"campus" | "private">(profile.profileVisibility ?? "campus")
+  const [profileNotifications, setProfileNotifications] = useState(profile.profileNotifications !== false)
+  const [technicalSkills, setTechnicalSkills] = useState(profile.technicalSkills ?? [])
+  const [profileInterests, setProfileInterests] = useState(profile.interests ?? [])
+  const [profileDomains, setProfileDomains] = useState(profile.domains ?? [])
+  const [currentProjects, setCurrentProjects] = useState(profile.currentProjects ?? [])
+  const [pastProjects, setPastProjects] = useState(profile.pastProjects ?? [])
+  const [teammateProjects, setTeammateProjects] = useState(profile.teammateProjects ?? [])
+  const [hackathons, setHackathons] = useState(profile.hackathons ?? [])
+  const [certifications, setCertifications] = useState(profile.certifications ?? [])
+  const [awards, setAwards] = useState(profile.awards ?? [])
+  const [profileClubs, setProfileClubs] = useState(profile.clubs ?? [])
+  const [volunteerClubs, setVolunteerClubs] = useState(profile.volunteerClubs ?? [])
+  const [registeredEvents, setRegisteredEvents] = useState(profile.registeredEvents ?? [])
+  const [attendedEvents, setAttendedEvents] = useState(profile.attendedEvents ?? [])
+  const [uploadingProfileAsset, setUploadingProfileAsset] = useState<"photo" | "resume" | null>(null)
+
+  const chooseProfilePhoto = async (file?: File) => {
+    if (!file || !file.type.startsWith("image/")) return
+    const reader = new FileReader()
+    reader.onload = () =>
+      setProfilePhoto(typeof reader.result === "string" ? reader.result : "")
+    reader.readAsDataURL(file)
+    setUploadingProfileAsset("photo")
+    setProfileError("")
+    try {
+      await onUploadProfileAsset("photo", file)
+      setProfilePhoto("")
+      setPublishedPost("Profile photo updated successfully")
+    } catch (error) {
+      setProfilePhoto("")
+      setProfileError(error instanceof Error ? error.message : "Unable to upload your profile photo.")
+    } finally {
+      setUploadingProfileAsset(null)
+    }
+  }
+
+  const chooseResume = async (file?: File) => {
+    if (!file) return
+    setUploadingProfileAsset("resume")
+    setProfileError("")
+    try {
+      await onUploadProfileAsset("resume", file)
+      setPublishedPost("Resume updated successfully")
+    } catch (error) {
+      setProfileError(error instanceof Error ? error.message : "Unable to upload your resume.")
+    } finally {
+      setUploadingProfileAsset(null)
+    }
+  }
+
+  const openProfileEditor = (section: ProfileSection) => {
+    setActiveProfileSection(section)
+    setProfileName(profile.name)
+    setProfileYear(profile.year ?? "1st year")
+    setProfileBranch(profile.branch ?? "CSE")
+    setProfileBio(profile.bio ?? "")
+    setProfileMobile(profile.mobile ?? "")
+    setProfilePersonalEmail(profile.personalEmail ?? "")
+    setProfileGithubUrl(profile.githubUrl ?? "")
+    setProfileLinkedinUrl(profile.linkedinUrl ?? "")
+    setTechnicalSkills(profile.technicalSkills ?? [])
+    setProfileInterests(profile.interests ?? [])
+    setProfileDomains(profile.domains ?? [])
+    setCurrentProjects(profile.currentProjects ?? [])
+    setPastProjects(profile.pastProjects ?? [])
+    setTeammateProjects(profile.teammateProjects ?? [])
+    setHackathons(profile.hackathons ?? [])
+    setCertifications(profile.certifications ?? [])
+    setAwards(profile.awards ?? [])
+    setProfileClubs(profile.clubs ?? [])
+    setVolunteerClubs(profile.volunteerClubs ?? [])
+    setRegisteredEvents(profile.registeredEvents ?? [])
+    setAttendedEvents(profile.attendedEvents ?? [])
+    setProfileVisibility(profile.profileVisibility ?? "campus")
+    setProfileNotifications(profile.profileNotifications !== false)
+    setProfileError("")
+    setEditingProfileSection(section)
+  }
+
+  const getProfileInput = (overrides: Partial<StudentProfileUpdate> = {}): StudentProfileUpdate => ({
+    name: profileName.trim(),
+    year: profileYear,
+    branch: profileBranch,
+    bio: profileBio.trim(),
+    mobile: profileMobile.trim(),
+    personalEmail: profilePersonalEmail.trim(),
+    githubUrl: profileGithubUrl.trim(),
+    linkedinUrl: profileLinkedinUrl.trim(),
+    technicalSkills,
+    interests: profileInterests,
+    domains: profileDomains,
+    currentProjects,
+    pastProjects,
+    teammateProjects,
+    hackathons,
+    certifications,
+    awards,
+    clubs: profileClubs,
+    volunteerClubs,
+    registeredEvents,
+    attendedEvents,
+    profileVisibility,
+    profileNotifications,
+    ...overrides,
+  })
+
+  const persistProfile = async (overrides: Partial<StudentProfileUpdate> = {}) => {
+    setSavingProfile(true)
+    setProfileError("")
+    try {
+      await onUpdateProfile(getProfileInput(overrides))
+      setPublishedPost("Profile updated successfully")
+      return true
+    } catch (error) {
+      setProfileError(error instanceof Error ? error.message : "Unable to update your profile.")
+      return false
+    } finally {
+      setSavingProfile(false)
+    }
+  }
+
+  const saveProfile = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (await persistProfile()) {
+      setEditingProfileSection(null)
+    }
+  }
+
+  const profileSectionEditor = (section: ProfileSection) => {
+    if (editingProfileSection !== section) return null
+    const editorTitles: Record<ProfileSection, string> = {
+      Overview: "Edit overview",
+      Contact: "Edit contact details",
+      Skills: "Edit skills and interests",
+      Projects: "Edit projects",
+      Resume: "Replace resume",
+      Achievements: "Edit achievements",
+      "My Clubs": "Edit club memberships",
+      "My Activity": "Edit event activity",
+      Settings: "Edit settings",
+    }
+    return (
+      <form onSubmit={saveProfile} className="mt-5 rounded-3xl border border-brand/20 bg-brand-soft/35 p-5 shadow-sm sm:p-6 md:col-span-3 lg:col-span-2">
+        <div className="flex items-center justify-between gap-4">
+          <div>
+            <p className="text-[11px] font-bold uppercase tracking-wider text-brand">Profile editor</p>
+            <h3 className="mt-1 text-base font-extrabold text-navy">{editorTitles[section]}</h3>
+          </div>
+          <AppButton onClick={() => setEditingProfileSection(null)} label={`Close ${section} editor`} className="grid size-9 place-items-center rounded-xl bg-panel text-muted shadow-sm hover:text-ink">
+            <Icon name="close" className="size-4" />
+          </AppButton>
+        </div>
+        <div className="mt-5 grid gap-4 sm:grid-cols-2">
+          {section === "Overview" && (
+            <>
+              <label className="sm:col-span-2">
+                <span className="mb-2 block text-xs font-bold text-ink">Full name</span>
+                <input value={profileName} onChange={(event) => setProfileName(event.target.value)} maxLength={100} required className="w-full rounded-xl border border-line bg-panel px-4 py-3 text-sm outline-none focus:border-brand focus:ring-2 focus:ring-brand/10" />
+              </label>
+              <label>
+                <span className="mb-2 block text-xs font-bold text-ink">Academic year</span>
+                <select value={profileYear} onChange={(event) => setProfileYear(event.target.value)} className="w-full rounded-xl border border-line bg-panel px-4 py-3 text-sm outline-none focus:border-brand">
+                  {["1st year", "2nd year", "3rd year", "4th year"].map((year) => <option key={year}>{year}</option>)}
+                </select>
+              </label>
+              <label>
+                <span className="mb-2 block text-xs font-bold text-ink">Department</span>
+                <select value={profileBranch} onChange={(event) => setProfileBranch(event.target.value)} className="w-full rounded-xl border border-line bg-panel px-4 py-3 text-sm outline-none focus:border-brand">
+                  {["CSE", "CSM", "ECE", "EEE", "CIVIL", "MECHANICAL"].map((branch) => <option key={branch}>{branch}</option>)}
+                </select>
+              </label>
+              <label className="sm:col-span-2">
+                <span className="mb-2 block text-xs font-bold text-ink">Bio</span>
+                <textarea value={profileBio} onChange={(event) => setProfileBio(event.target.value)} maxLength={500} rows={4} placeholder="Share your interests, goals, and what you are currently exploring." className="w-full resize-y rounded-xl border border-line bg-panel px-4 py-3 text-sm outline-none focus:border-brand" />
+                <span className="mt-1 block text-right text-[10px] font-semibold text-muted">{profileBio.length}/500</span>
+              </label>
+            </>
+          )}
+          {section === "Contact" && (
+            <>
+              <label>
+                <span className="mb-2 block text-xs font-bold text-ink">Phone</span>
+                <input type="tel" value={profileMobile} onChange={(event) => setProfileMobile(event.target.value)} maxLength={20} placeholder="+91 98765 43210" className="w-full rounded-xl border border-line bg-panel px-4 py-3 text-sm outline-none focus:border-brand" />
+              </label>
+              <label>
+                <span className="mb-2 block text-xs font-bold text-ink">Personal email</span>
+                <input type="email" value={profilePersonalEmail} onChange={(event) => setProfilePersonalEmail(event.target.value)} maxLength={254} placeholder="you@example.com" className="w-full rounded-xl border border-line bg-panel px-4 py-3 text-sm outline-none focus:border-brand" />
+              </label>
+              <label>
+                <span className="mb-2 block text-xs font-bold text-ink">LinkedIn</span>
+                <input type="url" value={profileLinkedinUrl} onChange={(event) => setProfileLinkedinUrl(event.target.value)} placeholder="https://linkedin.com/in/username" className="w-full rounded-xl border border-line bg-panel px-4 py-3 text-sm outline-none focus:border-brand" />
+              </label>
+              <label>
+                <span className="mb-2 block text-xs font-bold text-ink">GitHub</span>
+                <input type="url" value={profileGithubUrl} onChange={(event) => setProfileGithubUrl(event.target.value)} placeholder="https://github.com/username" className="w-full rounded-xl border border-line bg-panel px-4 py-3 text-sm outline-none focus:border-brand" />
+              </label>
+            </>
+          )}
+          {section === "Skills" && (
+            <>
+              <ProfileListEditor label="Technical skills" value={technicalSkills} onChange={setTechnicalSkills} placeholder={"React\nPython\nUI design"} />
+              <ProfileListEditor label="Interests" value={profileInterests} onChange={setProfileInterests} placeholder={"Hackathons\nPhotography\nRobotics"} />
+              <ProfileListEditor label="Domains" value={profileDomains} onChange={setProfileDomains} placeholder={"Web development\nArtificial intelligence"} />
+            </>
+          )}
+          {section === "Projects" && (
+            <>
+              <ProfileListEditor label="Current projects" value={currentProjects} onChange={setCurrentProjects} placeholder={"Campus navigation app\nSmart attendance system"} />
+              <ProfileListEditor label="Past projects" value={pastProjects} onChange={setPastProjects} placeholder={"Portfolio website\nWeather dashboard"} />
+              <ProfileListEditor label="Projects looking for teammates" value={teammateProjects} onChange={setTeammateProjects} placeholder="Use the exact title of a current project" />
+            </>
+          )}
+          {section === "Achievements" && (
+            <>
+              <ProfileListEditor label="Hackathons" value={hackathons} onChange={setHackathons} placeholder={"Northwood HackFest finalist\nCampus Code Sprint winner"} />
+              <ProfileListEditor label="Certifications" value={certifications} onChange={setCertifications} placeholder={"AWS Cloud Foundations\nGoogle UX Design"} />
+              <ProfileListEditor label="Awards" value={awards} onChange={setAwards} placeholder={"Dean's List 2026\nBest Club Volunteer"} />
+            </>
+          )}
+          {section === "My Clubs" && (
+            <>
+              <ProfileListEditor label="Clubs joined" value={profileClubs} onChange={setProfileClubs} placeholder={"Coders Club\nIEEE Club"} />
+              <ProfileListEditor label="Clubs where you volunteer" value={volunteerClubs} onChange={setVolunteerClubs} placeholder="Use the exact club name from Clubs joined" />
+            </>
+          )}
+          {section === "My Activity" && (
+            <>
+              <ProfileListEditor label="Registered events" value={registeredEvents} onChange={setRegisteredEvents} placeholder={"Annual Tech Symposium\nOpen Mic Night"} />
+              <ProfileListEditor label="Attended events" value={attendedEvents} onChange={setAttendedEvents} placeholder={"Freshers Welcome\nAI Workshop"} />
+            </>
+          )}
+        </div>
+        {profileError && <p className="mt-4 rounded-xl bg-rose-50 px-4 py-3 text-xs font-bold text-rose-600">{profileError}</p>}
+        <div className="mt-5 flex justify-end">
+          <AppButton type="submit" disabled={savingProfile} className="inline-flex items-center gap-2 rounded-xl bg-brand px-5 py-3 text-xs font-bold text-white hover:bg-brand-dark disabled:opacity-60">
+            <Icon name="check" className="size-4" /> {savingProfile ? "Saving..." : `Save ${section.toLowerCase()}`}
+          </AppButton>
+        </div>
+      </form>
+    )
+  }
 
   const navigateToSection = (nextSection: string) => {
     setSelectedClub(null);
+    setSelectedFinderGroup(null);
     if (nextSection === activeNav) return;
     setSectionHistory((history) => [...history, activeNav]);
     setActiveNav(nextSection);
   };
+
+  const openFinderGroup = async (groupName: string) => {
+    setSelectedFinderGroup(groupName)
+    setFinderGroupLoading(true)
+    setFinderGroupError("")
+    try {
+      setFinderSubgroups(await onGetFinderSubgroups(groupName))
+    } catch (error) {
+      setFinderGroupError(error instanceof Error ? error.message : "Unable to load teams in this group.")
+    } finally {
+      setFinderGroupLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    onGetGroupJoinRequests().then(setGroupJoinRequests).catch(() => undefined)
+  }, [])
+
+  const toggleSavedSubgroup = (subgroup: FinderSubgroup) => {
+    setSavedFinderSubgroups((savedSubgroups) => {
+      const exists = savedSubgroups.some((savedSubgroup) => savedSubgroup.id === subgroup.id)
+      const nextSubgroups = exists
+        ? savedSubgroups.filter((savedSubgroup) => savedSubgroup.id !== subgroup.id)
+        : [subgroup, ...savedSubgroups]
+      localStorage.setItem(`campusconnect-saved-groups:${profile.id}`, JSON.stringify(nextSubgroups))
+      return nextSubgroups
+    })
+  }
+
+  const sendJoinRequest = async (subgroup: FinderSubgroup) => {
+    setSendingJoinRequestId(subgroup.id)
+    setFinderGroupError("")
+    try {
+      await onRequestToJoinGroup(subgroup)
+      setRequestedSubgroupIds((ids) => new Set(ids).add(subgroup.id))
+      setPublishedPost("Join request sent successfully")
+    } catch (error) {
+      setFinderGroupError(error instanceof Error ? error.message : "Unable to send your join request.")
+    } finally {
+      setSendingJoinRequestId(null)
+    }
+  }
+
+  const submitFinderSubgroup = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (!selectedFinderGroup) return
+    setCreatingSubgroup(true)
+    setFinderGroupError("")
+    try {
+      const subgroup = await onCreateFinderSubgroup({
+        parentGroup: selectedFinderGroup,
+        teamName: teamName.trim(),
+        teamLeadName: teamLeadName.trim(),
+        requirements: teamRequirements.trim(),
+        size: Number(teamSize),
+        remarks: teamRemarks.trim(),
+      })
+      setFinderSubgroups((subgroups) => [subgroup, ...subgroups])
+      setTeamName("")
+      setTeamLeadName(profile.name)
+      setTeamRequirements("")
+      setTeamSize("4")
+      setTeamRemarks("")
+      setSubgroupModalOpen(false)
+      setPublishedPost("Team created successfully")
+    } catch (error) {
+      setFinderGroupError(error instanceof Error ? error.message : "Unable to create this team.")
+    } finally {
+      setCreatingSubgroup(false)
+    }
+  }
 
   const returnToPreviousSection = () => {
     if (selectedClub) {
@@ -444,7 +871,6 @@ function Dashboard({
   const sectionNav = [
     ["All", "home"],
     ["Official", "shield"],
-    ["Academics", "graduation"],
     ["Clubs", "users"],
     ["Sports", "calendar"],
     ["Beyond Campus", "globe"],
@@ -453,7 +879,7 @@ function Dashboard({
     ["My Profile", "user"],
   ] as const;
   const nav = sectionNav.filter(([item]) => {
-    const hiddenFromVolunteers = item === "Official" || item === "Academics" || item === "Sports" || item === "Beyond Campus";
+    const hiddenFromVolunteers = item === "Official" || item === "Sports" || item === "Beyond Campus";
     return !(role === "volunteer" && hiddenFromVolunteers) && (role === "student" || item !== "Group Finder");
   });
 
@@ -467,11 +893,6 @@ function Dashboard({
       eyebrow: "Verified university information",
       title: "Official",
       description: "Important announcements and notices from university administration.",
-    },
-    Academics: {
-      eyebrow: "Your academic campus",
-      title: "Academics",
-      description: "Registration notices, learning opportunities, and departmental updates.",
     },
     Clubs: {
       eyebrow: "Connect with your community",
@@ -524,8 +945,7 @@ function Dashboard({
   const showFeaturedNotice = dismissedNoticeId !== featuredNoticeId
     && (featuredPost
       ? activeNav === "All" || featuredPost.sections.includes(activeNav)
-      : activeNav === "All" || (role !== "volunteer" && (activeNav === "Official" || activeNav === "Academics")));
-  const unreadRequestCount = sectionChangeRequests.filter((request) => !request.readAt).length;
+      : activeNav === "All" || (role !== "volunteer" && activeNav === "Official"));
   const detectedPostLinks = extractLinks(postDescription);
   return (
     <div className="min-h-screen bg-surface text-ink">
@@ -591,34 +1011,22 @@ function Dashboard({
               className="w-full rounded-xl border border-line bg-surface py-3 pl-11 pr-4 text-sm outline-none transition placeholder:text-muted focus:border-brand focus:bg-panel focus:ring-4 focus:ring-brand-soft"
             />
           </div>
-          {role === "student" && (
-            <AppButton
-              label="Request section change"
-              onClick={() => setSectionRequestOpen(true)}
-              className="flex items-center gap-2 rounded-xl border border-line bg-panel p-3 text-muted hover:border-brand hover:bg-brand-soft hover:text-brand sm:px-4"
-            >
-              <Icon name="swap" className="size-5" />
-              <span className="hidden text-xs font-bold md:inline">Change section</span>
-            </AppButton>
-          )}
           <ThemeSwitcher theme={theme} onChange={onThemeChange} compact />
           <div className="relative">
             <AppButton
               label="Notifications"
               onClick={() => {
-                const opening = !notificationOpen;
-                setNotificationOpen(opening);
-                if (opening && role === "faculty" && unreadRequestCount > 0) {
-                  void onMarkSectionChangeRequestsRead();
+                const opening = !notificationOpen
+                setNotificationOpen(opening)
+                if (opening && role === "student") {
+                  void onGetGroupJoinRequests().then(setGroupJoinRequests).catch(() => undefined)
                 }
               }}
               className={`relative rounded-xl border p-3 ${notificationOpen ? "border-brand bg-brand-soft text-brand" : "border-line text-muted hover:bg-surface"}`}
             >
               <Icon name="bell" className="size-5" />
-              {(role !== "faculty" || unreadRequestCount > 0) && (
-                <span className="absolute right-2 top-2 grid min-w-2 place-items-center rounded-full border-2 border-panel bg-rose-500 px-0.5 text-[8px] font-extrabold leading-3 text-white">
-                  {role === "faculty" && unreadRequestCount > 0 ? unreadRequestCount : ""}
-                </span>
+              {groupJoinRequests.length > 0 && (
+                <span className="absolute right-1.5 top-1.5 grid min-w-4 place-items-center rounded-full border-2 border-panel bg-rose-500 px-1 text-[8px] font-extrabold leading-3 text-white">{groupJoinRequests.length}</span>
               )}
             </AppButton>
             {notificationOpen && (
@@ -627,44 +1035,26 @@ function Dashboard({
                   <div>
                     <p className="text-sm font-extrabold text-navy">Notifications</p>
                     <p className="mt-0.5 text-[11px] text-muted">
-                      {role === "faculty" ? `${sectionChangeRequests.length} section change request${sectionChangeRequests.length === 1 ? "" : "s"}` : "Your latest campus updates"}
+                      {groupJoinRequests.length} team join request{groupJoinRequests.length === 1 ? "" : "s"}
                     </p>
                   </div>
                   <AppButton label="Close notifications" onClick={() => setNotificationOpen(false)} className="rounded-lg p-1.5 text-muted hover:bg-surface hover:text-ink">
                     <Icon name="close" className="size-4" />
                   </AppButton>
                 </div>
-                {role === "faculty" && sectionChangeRequests.length > 0 ? (
+                {groupJoinRequests.length > 0 ? (
                   <div className="max-h-96 overflow-y-auto p-3">
-                    {sectionChangeRequests.map((request) => (
+                    {groupJoinRequests.map((request) => (
                       <div key={request.id} className="mb-2 rounded-xl bg-surface p-4 last:mb-0">
-                        <div className="flex items-start justify-between gap-3">
-                          <div>
-                            <p className="text-xs font-extrabold text-navy">{request.studentName}</p>
-                            <p className="mt-1 text-[11px] font-semibold text-brand">
-                              Section {request.currentSection} → Section {request.requestedSection}
-                            </p>
+                        <div className="flex items-start gap-3">
+                          <div className="grid size-9 shrink-0 place-items-center rounded-xl bg-brand-soft text-brand"><Icon name="users" className="size-4" /></div>
+                          <div className="min-w-0">
+                            <p className="text-xs font-extrabold text-navy">{request.requesterName} requested to join</p>
+                            <p className="mt-1 text-xs font-bold text-brand">{request.teamName}</p>
+                            <p className="mt-1 break-all text-[10px] text-muted">{request.requesterEmail}</p>
+                            <span className="mt-3 inline-flex rounded-full bg-amber-100 px-2.5 py-1 text-[9px] font-bold text-amber-700">Pending request</span>
                           </div>
-                          <span className={`rounded-full px-2 py-1 text-[9px] font-bold ${
-                            request.status === "approved"
-                              ? "bg-emerald-100 text-emerald-700"
-                              : request.status === "declined"
-                                ? "bg-rose-100 text-rose-700"
-                                : "bg-amber-100 text-amber-700"
-                          }`}>
-                            {request.status === "approved" ? "Approved" : request.status === "declined" ? "Declined" : "Pending"}
-                          </span>
                         </div>
-                        <p className="mt-3 text-[11px] leading-relaxed text-muted">
-                          {request.reason || "No reason was provided."}
-                        </p>
-                        <p className="mt-3 text-[9px] font-semibold uppercase tracking-wider text-muted">Submitted just now</p>
-                        {(!request.status || request.status === "pending") && (
-                          <div className="mt-3 flex gap-2 border-t border-line pt-3">
-                            <AppButton onClick={() => void onUpdateSectionChangeRequest(request.id, "approved")} className="flex-1 rounded-lg bg-emerald-100 px-3 py-2 text-[10px] font-bold text-emerald-700 hover:bg-emerald-600 hover:text-white">Approve</AppButton>
-                            <AppButton onClick={() => void onUpdateSectionChangeRequest(request.id, "declined")} className="flex-1 rounded-lg bg-rose-100 px-3 py-2 text-[10px] font-bold text-rose-700 hover:bg-rose-600 hover:text-white">Decline</AppButton>
-                          </div>
-                        )}
                       </div>
                     ))}
                   </div>
@@ -672,7 +1062,7 @@ function Dashboard({
                   <div className="px-6 py-10 text-center">
                     <div className="mx-auto grid size-11 place-items-center rounded-xl bg-brand-soft text-brand"><Icon name="bell" className="size-5" /></div>
                     <p className="mt-4 text-sm font-extrabold text-navy">No new notifications</p>
-                    <p className="mt-1 text-xs text-muted">New updates will appear here.</p>
+                    <p className="mt-1 text-xs text-muted">Team join requests will appear here.</p>
                   </div>
                 )}
               </div>
@@ -686,25 +1076,27 @@ function Dashboard({
         </header>
 
         <div className="mx-auto max-w-screen-2xl p-5 md:p-8 lg:p-10">
-          <section className="mb-8 flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
-            <div className="flex items-start gap-3">
-              {(selectedClub || sectionHistory.length > 0) && (
-                <AppButton
-                  label="Return to previous section"
-                  onClick={returnToPreviousSection}
-                  className="mt-1 grid size-10 shrink-0 place-items-center rounded-xl border border-line bg-panel text-muted shadow-sm hover:border-brand hover:text-brand"
-                >
-                  <Icon name="arrow" className="size-5 rotate-180" />
-                </AppButton>
-              )}
-              <div>
-                <p className="mb-1 text-sm font-semibold text-brand">{currentStudentSection.eyebrow}</p>
-                <h1 className="text-3xl font-extrabold tracking-tight text-navy md:text-4xl">{currentStudentSection.title}</h1>
-                <p className="mt-2 text-sm text-muted md:text-base">{currentStudentSection.description}</p>
+          {!(activeNav === "Group Finder" && selectedFinderGroup) && (
+            <section className="mb-8 flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
+              <div className="flex items-start gap-3">
+                {(selectedClub || sectionHistory.length > 0) && (
+                  <AppButton
+                    label="Return to previous section"
+                    onClick={returnToPreviousSection}
+                    className="mt-1 grid size-10 shrink-0 place-items-center rounded-xl border border-line bg-panel text-muted shadow-sm hover:border-brand hover:text-brand"
+                  >
+                    <Icon name="arrow" className="size-5 rotate-180" />
+                  </AppButton>
+                )}
+                <div>
+                  <p className="mb-1 text-sm font-semibold text-brand">{currentStudentSection.eyebrow}</p>
+                  <h1 className="text-3xl font-extrabold tracking-tight text-navy md:text-4xl">{currentStudentSection.title}</h1>
+                  <p className="mt-2 text-sm text-muted md:text-base">{currentStudentSection.description}</p>
+                </div>
               </div>
-            </div>
-            <div className="flex items-center gap-2 text-sm font-medium text-muted"><span className="size-2 rounded-full bg-emerald-500" /> Campus is open · Normal operations</div>
-          </section>
+              <div className="flex items-center gap-2 text-sm font-medium text-muted"><span className="size-2 rounded-full bg-emerald-500" /> Campus is open · Normal operations</div>
+            </section>
+          )}
 
           {showFeaturedNotice && (
             <section className="relative mb-8 overflow-hidden rounded-3xl bg-strong px-6 py-7 text-white shadow-xl shadow-strong/10 md:px-9 md:py-8">
@@ -814,7 +1206,6 @@ function Dashboard({
               <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
                 {[
                   ["Official", "shield", "3 new notices", "Verified university updates", "bg-violet-50 text-violet-700"],
-                  ["Academics", "graduation", "5 updates", "Courses, workshops, and learning", "bg-sky-50 text-sky-700"],
                   ["Clubs", "users", "12 activities", "Societies and student communities", "bg-amber-50 text-amber-700"],
                   ["Sports", "calendar", "4 upcoming", "Games, trials, and recreation", "bg-emerald-50 text-emerald-700"],
                   ["Beyond Campus", "globe", "8 opportunities", "Internships, competitions, and scholarships", "bg-cyan-50 text-cyan-700"],
@@ -822,7 +1213,7 @@ function Dashboard({
                   ["Saved", "bookmark", "Your collection", "Important content kept for later", "bg-rose-50 text-rose-700"],
                   ["My Profile", "user", "Account settings", "Identity, role, and portal access", "bg-slate-100 text-slate-700"],
                 ].filter(([title]) => {
-                  const hiddenFromVolunteers = title === "Official" || title === "Academics" || title === "Sports" || title === "Beyond Campus";
+                  const hiddenFromVolunteers = title === "Official" || title === "Sports" || title === "Beyond Campus";
                   return !(role === "volunteer" && hiddenFromVolunteers) && (role === "student" || title !== "Group Finder");
                 }).map(([title, icon, count, copy, color]) => (
                   <AppButton key={title} onClick={() => navigateToSection(title)} className="group rounded-2xl border border-line bg-panel p-5 text-left shadow-sm hover:-translate-y-0.5 hover:border-brand/30 hover:shadow-md">
@@ -900,100 +1291,855 @@ function Dashboard({
 
           {role === "student" && activeNav === "Group Finder" && (
             <section>
-              <div className="mb-5 flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
-                <div>
-                  <h2 className="text-lg font-extrabold text-navy">Groups looking for members</h2>
-                  <p className="mt-1 text-sm text-muted">Connect with students who share your academic and extracurricular goals.</p>
-                </div>
-                <span className="rounded-full bg-brand-soft px-3 py-2 text-xs font-bold text-brand">View-only access</span>
-              </div>
-              <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-                {[
-                  ["IG", "Ideate Group", "Ideas & innovation", "Open to all students", "6 spots open", "Connect with creative students to brainstorm, validate, and develop promising new ideas.", "bg-amber-100 text-amber-700"],
-                  ["HG", "Hackathon Group", "Build & compete", "Open to all branches", "4 spots open", "Form a multidisciplinary team to prepare projects for upcoming campus and national hackathons.", "bg-violet-100 text-violet-700"],
-                  ["SG", "Study Group", "Learn together", "Open to all years", "8 spots open", "Find classmates for focused study sessions, exam preparation, and peer learning.", "bg-sky-100 text-sky-700"],
-                ].map(([initials, name, category, audience, spots, description, color]) => (
-                  <article key={name} className="flex flex-col rounded-2xl border border-line bg-panel p-5 shadow-sm transition hover:-translate-y-0.5 hover:border-brand/30 hover:shadow-md">
-                    <div className="flex items-start justify-between gap-4">
-                      <div className={`grid size-11 place-items-center rounded-xl text-xs font-extrabold ${color}`}>{initials}</div>
-                      <span className="rounded-full bg-emerald-50 px-3 py-1 text-[10px] font-bold text-emerald-700">{spots}</span>
+              {selectedFinderGroup ? (
+                <>
+                  <div className="mb-6 flex items-start justify-between gap-3">
+                    <div className="flex min-w-0 flex-1 items-start gap-3">
+                      <AppButton onClick={() => setSelectedFinderGroup(null)} label="Back to Group Finder" className="grid size-10 shrink-0 place-items-center rounded-xl border border-line bg-panel text-muted hover:border-brand hover:text-brand">
+                        <Icon name="arrow" className="size-5 rotate-180" />
+                      </AppButton>
+                      <div>
+                        <p className="text-xs font-bold uppercase tracking-wider text-brand">Group Finder</p>
+                        <h2 className="mt-1 text-2xl font-extrabold text-navy">{selectedFinderGroup}</h2>
+                        <p className="mt-1 text-sm text-muted">Browse student teams or create a new team inside this group.</p>
+                      </div>
                     </div>
-                    <p className="mt-5 text-[10px] font-bold uppercase tracking-wider text-brand">{category}</p>
-                    <h2 className="mt-1 text-base font-extrabold text-navy">{name}</h2>
-                    <p className="mt-1 text-[11px] font-semibold text-muted">{audience}</p>
-                    <p className="mt-3 flex-1 text-xs leading-relaxed text-muted">{description}</p>
-                    <AppButton className="mt-5 flex w-full items-center justify-center gap-2 rounded-xl bg-surface py-3 text-xs font-bold text-ink hover:bg-brand hover:text-white">View group <Icon name="arrow" className="size-4" /></AppButton>
-                  </article>
-                ))}
-              </div>
+                    <div className="flex shrink-0 items-center gap-2">
+                      <span className="hidden rounded-full bg-brand-soft px-3 py-2 text-xs font-bold text-brand sm:inline-flex">{finderSubgroups.length} team{finderSubgroups.length === 1 ? "" : "s"}</span>
+                      <AppButton onClick={() => setSubgroupModalOpen(true)} className="flex items-center gap-2 rounded-xl bg-brand px-3 py-3 text-xs font-bold text-white shadow-sm hover:bg-brand-dark sm:px-5 sm:text-sm">
+                        <Icon name="plus" className="size-4" /> <span className="hidden sm:inline">Create team</span><span className="sm:hidden">Create</span>
+                      </AppButton>
+                    </div>
+                  </div>
+
+                  {finderGroupError && <p className="mb-5 rounded-xl bg-rose-50 px-4 py-3 text-xs font-semibold text-rose-600">{finderGroupError}</p>}
+
+                  <div className="space-y-4">
+                      {finderGroupLoading ? (
+                        <div className="rounded-2xl border border-line bg-panel px-6 py-12 text-center text-sm font-bold text-muted">Loading teams...</div>
+                      ) : finderSubgroups.length > 0 ? (
+                        finderSubgroups.map((subgroup) => (
+                          <article key={subgroup.id} className="rounded-2xl border border-line bg-panel p-5 shadow-sm">
+                            <div className="flex flex-wrap items-start justify-between gap-3">
+                              <div>
+                                <p className="text-[10px] font-bold uppercase tracking-wider text-brand">Team</p>
+                                <h3 className="mt-1 text-base font-extrabold text-navy">{subgroup.teamName}</h3>
+                                <p className="mt-1 text-xs font-semibold text-muted">Led by {subgroup.teamLeadName}</p>
+                              </div>
+                              <span className="rounded-full bg-emerald-50 px-3 py-1 text-[10px] font-bold text-emerald-700">Size {subgroup.size}</span>
+                            </div>
+                            <div className="mt-4 rounded-xl bg-surface p-4">
+                              <p className="text-[10px] font-bold uppercase tracking-wider text-muted">Requirements</p>
+                              <p className="mt-2 whitespace-pre-line text-xs leading-relaxed text-ink">{subgroup.requirements}</p>
+                            </div>
+                            {subgroup.remarks && <p className="mt-4 text-xs leading-relaxed text-muted"><span className="font-bold text-ink">Remarks:</span> {subgroup.remarks}</p>}
+                            <div className="mt-5 flex flex-col gap-2 border-t border-line pt-4 sm:flex-row">
+                              <AppButton onClick={() => toggleSavedSubgroup(subgroup)} className={`flex flex-1 items-center justify-center gap-2 rounded-xl px-4 py-3 text-xs font-bold ${savedFinderSubgroups.some((savedSubgroup) => savedSubgroup.id === subgroup.id) ? "bg-brand-soft text-brand" : "bg-surface text-ink hover:text-brand"}`}>
+                                <Icon name="bookmark" className="size-4" /> {savedFinderSubgroups.some((savedSubgroup) => savedSubgroup.id === subgroup.id) ? "Saved" : "Save team"}
+                              </AppButton>
+                              {subgroup.creatorId === profile.id || (subgroup.creatorId === "local" && subgroup.teamLeadName === profile.name) ? (
+                                <span className="flex flex-1 items-center justify-center rounded-xl bg-emerald-50 px-4 py-3 text-xs font-bold text-emerald-700">You lead this team</span>
+                              ) : (
+                                <AppButton
+                                  onClick={() => void sendJoinRequest(subgroup)}
+                                  disabled={sendingJoinRequestId === subgroup.id || requestedSubgroupIds.has(subgroup.id)}
+                                  className="flex flex-1 items-center justify-center gap-2 rounded-xl bg-brand px-4 py-3 text-xs font-bold text-white hover:bg-brand-dark disabled:cursor-not-allowed disabled:opacity-60"
+                                >
+                                  <Icon name="users" className="size-4" />
+                                  {requestedSubgroupIds.has(subgroup.id) ? "Request sent" : sendingJoinRequestId === subgroup.id ? "Sending..." : "Request to join"}
+                                </AppButton>
+                              )}
+                            </div>
+                          </article>
+                        ))
+                      ) : (
+                        <div className="rounded-2xl border border-dashed border-line bg-panel px-6 py-12 text-center">
+                          <div className="mx-auto grid size-12 place-items-center rounded-2xl bg-brand-soft text-brand"><Icon name="users" /></div>
+                          <h3 className="mt-4 text-sm font-extrabold text-navy">No teams created yet</h3>
+                          <p className="mt-2 text-xs text-muted">Create the first team in {selectedFinderGroup}.</p>
+                        </div>
+                      )}
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="mb-5 flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
+                    <div>
+                      <h2 className="text-lg font-extrabold text-navy">Groups looking for members</h2>
+                      <p className="mt-1 text-sm text-muted">Open a group to browse teams or create your own subgroup.</p>
+                    </div>
+                    <span className="rounded-full bg-brand-soft px-3 py-2 text-xs font-bold text-brand">Student access</span>
+                  </div>
+                  <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+                    {[
+                      ["IG", "Ideate Group", "Ideas & innovation", "Open to all students", "Connect with creative students to brainstorm, validate, and develop promising new ideas.", "bg-amber-100 text-amber-700"],
+                      ["HG", "Hackathon Group", "Build & compete", "Open to all branches", "Form a multidisciplinary team to prepare projects for upcoming campus and national hackathons.", "bg-violet-100 text-violet-700"],
+                      ["PG", "Project Group", "Create & collaborate", "Open to all skills", "Meet students who want to plan, build, and showcase collaborative technical or creative projects.", "bg-emerald-100 text-emerald-700"],
+                      ["SG", "Study Group", "Learn together", "Open to all years", "Find classmates for focused study sessions, exam preparation, and peer learning.", "bg-sky-100 text-sky-700"],
+                    ].map(([initials, name, category, audience, description, color]) => (
+                      <article key={name} className="flex flex-col rounded-2xl border border-line bg-panel p-5 shadow-sm transition hover:-translate-y-0.5 hover:border-brand/30 hover:shadow-md">
+                        <div className={`grid size-11 place-items-center rounded-xl text-xs font-extrabold ${color}`}>{initials}</div>
+                        <p className="mt-5 text-[10px] font-bold uppercase tracking-wider text-brand">{category}</p>
+                        <h2 className="mt-1 text-base font-extrabold text-navy">{name}</h2>
+                        <p className="mt-1 text-[11px] font-semibold text-muted">{audience}</p>
+                        <p className="mt-3 flex-1 text-xs leading-relaxed text-muted">{description}</p>
+                        <AppButton onClick={() => void openFinderGroup(name)} className="mt-5 flex w-full items-center justify-center gap-2 rounded-xl bg-surface py-3 text-xs font-bold text-ink hover:bg-brand hover:text-white">Open group <Icon name="arrow" className="size-4" /></AppButton>
+                      </article>
+                    ))}
+                  </div>
+                </>
+              )}
             </section>
           )}
 
           {activeNav === "Saved" && (
-            <section className="rounded-3xl border border-dashed border-line bg-panel px-6 py-16 text-center">
-              <div className="mx-auto grid size-14 place-items-center rounded-2xl bg-brand-soft text-brand"><Icon name="bookmark" className="size-6" /></div>
-              <h2 className="mt-5 text-lg font-extrabold text-navy">Nothing saved yet</h2>
-              <p className="mx-auto mt-2 max-w-md text-sm leading-relaxed text-muted">Items you save from Official, Academics, Clubs, or Sports will appear here for easy access.</p>
-              <AppButton onClick={() => navigateToSection("All")} className="mt-6 inline-flex items-center gap-2 rounded-xl bg-brand px-5 py-3 text-xs font-bold text-white hover:bg-brand-dark">Browse campus sections <Icon name="arrow" className="size-4" /></AppButton>
-            </section>
+            savedFinderSubgroups.length > 0 ? (
+              <section>
+                <div className="mb-5">
+                  <h2 className="text-lg font-extrabold text-navy">Saved teams</h2>
+                  <p className="mt-1 text-sm text-muted">Teams you saved from Group Finder.</p>
+                </div>
+                <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+                  {savedFinderSubgroups.map((subgroup) => (
+                    <article key={subgroup.id} className="rounded-2xl border border-line bg-panel p-5 shadow-sm">
+                      <div className="flex items-start justify-between gap-3">
+                        <div>
+                          <p className="text-[10px] font-bold uppercase tracking-wider text-brand">{subgroup.parentGroup}</p>
+                          <h3 className="mt-1 text-base font-extrabold text-navy">{subgroup.teamName}</h3>
+                          <p className="mt-1 text-xs font-semibold text-muted">Led by {subgroup.teamLeadName}</p>
+                        </div>
+                        <span className="rounded-full bg-emerald-50 px-3 py-1 text-[10px] font-bold text-emerald-700">Size {subgroup.size}</span>
+                      </div>
+                      <p className="mt-4 line-clamp-3 text-xs leading-relaxed text-muted">{subgroup.requirements}</p>
+                      <div className="mt-5 flex gap-2">
+                        <AppButton onClick={() => toggleSavedSubgroup(subgroup)} className="flex flex-1 items-center justify-center gap-2 rounded-xl bg-brand-soft px-4 py-3 text-xs font-bold text-brand">
+                          <Icon name="bookmark" className="size-4" /> Remove
+                        </AppButton>
+                        <AppButton onClick={() => { setActiveNav("Group Finder"); void openFinderGroup(subgroup.parentGroup); }} className="flex flex-1 items-center justify-center gap-2 rounded-xl bg-brand px-4 py-3 text-xs font-bold text-white hover:bg-brand-dark">
+                          Open <Icon name="arrow" className="size-4" />
+                        </AppButton>
+                      </div>
+                    </article>
+                  ))}
+                </div>
+              </section>
+            ) : (
+              <section className="rounded-3xl border border-dashed border-line bg-panel px-6 py-16 text-center">
+                <div className="mx-auto grid size-14 place-items-center rounded-2xl bg-brand-soft text-brand"><Icon name="bookmark" className="size-6" /></div>
+                <h2 className="mt-5 text-lg font-extrabold text-navy">Nothing saved yet</h2>
+                <p className="mx-auto mt-2 max-w-md text-sm leading-relaxed text-muted">Teams you save from Group Finder will appear here.</p>
+                <AppButton onClick={() => navigateToSection("Group Finder")} className="mt-6 inline-flex items-center gap-2 rounded-xl bg-brand px-5 py-3 text-xs font-bold text-white hover:bg-brand-dark">Browse groups <Icon name="arrow" className="size-4" /></AppButton>
+              </section>
+            )
           )}
 
           {activeNav === "My Profile" && (
-            <section className="grid gap-5 lg:grid-cols-[1.2fr_0.8fr]">
-              <div className="rounded-3xl border border-line bg-panel p-6 shadow-sm sm:p-8">
-                <div className="flex flex-col gap-5 sm:flex-row sm:items-center">
-                  <div className="grid size-20 shrink-0 place-items-center rounded-2xl bg-violet-100 text-2xl font-extrabold text-violet-700">
-                    {role === "student" ? "AM" : role === "faculty" ? "FM" : "CV"}
-                  </div>
-                  <div className="min-w-0">
-                    <span className="rounded-full bg-brand-soft px-3 py-1 text-[11px] font-bold text-brand">
-                      {role === "student" ? "Student" : role === "faculty" ? "Faculty" : "Club volunteer"}
-                    </span>
-                    <h2 className="mt-3 text-2xl font-extrabold text-navy">
-                      {profile.name}
-                    </h2>
-                    <p className="mt-1 text-sm text-muted">
-                      {role === "student" ? `${profile.rollNumber ?? "Student"} · ${profile.branch ?? ""} · ${profile.year ?? ""} · Section ${profile.section ?? "—"}` : role === "faculty" ? "Northwood University Faculty" : "Registered campus club team"}
-                    </p>
+            <section className="space-y-5">
+              <div className="overflow-hidden rounded-3xl border border-line bg-panel shadow-sm">
+                <div className="bg-gradient-to-r from-brand-soft via-panel to-violet-50 p-6 sm:p-8">
+                  <div className="flex flex-col gap-5 sm:flex-row sm:items-center">
+                    <div className="group relative size-24 shrink-0 overflow-hidden rounded-3xl bg-violet-100 text-violet-700 shadow-sm">
+                      {profilePhoto || profile.photoUrl ? (
+                        <img
+                          src={profilePhoto || profile.photoUrl}
+                          alt={`${profile.name}'s profile`}
+                          className="size-full object-cover"
+                        />
+                      ) : (
+                        <div className="grid size-full place-items-center text-2xl font-extrabold">
+                          {profile.name
+                            .split(/\s+/)
+                            .filter(Boolean)
+                            .slice(0, 2)
+                            .map((part) => part[0])
+                            .join("")
+                            .toUpperCase() ||
+                            (role === "student"
+                              ? "ST"
+                              : role === "faculty"
+                                ? "FM"
+                                : "CV")}
+                        </div>
+                      )}
+                      {role === "student" && (
+                        <label className="absolute inset-x-0 bottom-0 cursor-pointer bg-strong/75 py-2 text-center text-[10px] font-bold text-white opacity-0 transition group-hover:opacity-100 focus-within:opacity-100">
+                          {uploadingProfileAsset === "photo" ? "Uploading..." : "Change photo"}
+                          <input
+                            type="file"
+                            accept="image/*"
+                            className="sr-only"
+                            onChange={(event) =>
+                              chooseProfilePhoto(event.target.files?.[0])
+                            }
+                          />
+                        </label>
+                      )}
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <span className="rounded-full bg-panel px-3 py-1 text-[11px] font-bold text-brand shadow-sm">
+                        {role === "student"
+                          ? "Student"
+                          : role === "faculty"
+                            ? "Faculty"
+                            : "Club volunteer"}
+                      </span>
+                      <h2 className="mt-3 text-2xl font-extrabold text-navy">
+                        {profile.name}
+                      </h2>
+                      <p className="mt-1 text-sm text-muted">
+                        {role === "student"
+                          ? `${profile.rollNumber ?? "Student"} · ${profile.branch ?? ""} · ${profile.year ?? ""} · Section ${profile.section ?? "—"}`
+                          : role === "faculty"
+                            ? "Northwood University Faculty"
+                            : "Registered campus club team"}
+                      </p>
+                    </div>
+                    {role === "student" && (
+                      <AppButton
+                        onClick={() => openProfileEditor("Overview")}
+                        className="inline-flex items-center justify-center gap-2 rounded-xl border border-line bg-panel px-4 py-2.5 text-xs font-bold text-ink shadow-sm hover:border-brand/40 hover:text-brand"
+                      >
+                        <Icon name="edit" className="size-4" /> Edit profile
+                      </AppButton>
+                    )}
                   </div>
                 </div>
-                <div className="mt-8 grid gap-4 border-t border-line pt-6 sm:grid-cols-2">
-                  <div className="rounded-2xl bg-surface p-4">
-                    <p className="text-[11px] font-bold uppercase tracking-wider text-muted">{role === "student" ? "Student ID" : role === "faculty" ? "Faculty ID" : "Volunteer ID"}</p>
-                    <p className="mt-2 text-sm font-extrabold text-navy">{role === "student" ? "NU24CS1042" : role === "faculty" ? "FAC-2024-018" : "CLUB-VOL-024"}</p>
+
+                {role === "student" && (
+                  <div className="border-t border-line px-3 py-3 sm:px-5">
+                    <div className="flex gap-1 overflow-x-auto pb-1">
+                      {([
+                        ["Overview", "user"],
+                        ["Contact", "globe"],
+                        ["Skills", "graduation"],
+                        ["Projects", "bookmark"],
+                        ["Resume", "upload"],
+                        ["Achievements", "shield"],
+                        ["My Clubs", "users"],
+                        ["My Activity", "calendar"],
+                        ["Settings", "edit"],
+                      ] as const).map(([section, icon]) => (
+                        <AppButton
+                          key={section}
+                          onClick={() => {
+                            setActiveProfileSection(section)
+                            setEditingProfileSection(null)
+                                                }}
+                          className={`flex shrink-0 items-center gap-2 rounded-xl px-3.5 py-2.5 text-xs font-bold ${
+                            activeProfileSection === section
+                              ? "bg-brand text-white shadow-sm"
+                              : "text-muted hover:bg-surface hover:text-ink"
+                          }`}
+                        >
+                          <Icon name={icon} className="size-4" /> {section}
+                        </AppButton>
+                      ))}
+                    </div>
                   </div>
-                  <div className="rounded-2xl bg-surface p-4">
-                    <p className="text-[11px] font-bold uppercase tracking-wider text-muted">Account status</p>
-                    <p className="mt-2 flex items-center gap-2 text-sm font-extrabold text-emerald-700"><span className="size-2 rounded-full bg-emerald-500" /> Active and verified</p>
-                  </div>
-                </div>
-                <div className="mt-6 flex flex-col justify-between gap-4 rounded-2xl border border-rose-100 bg-rose-50 p-4 sm:flex-row sm:items-center">
-                  <div>
-                    <p className="text-sm font-extrabold text-navy">Sign out of CampusConnect</p>
-                    <p className="mt-1 text-xs text-muted">You’ll need to enter your portal credentials to return.</p>
-                  </div>
-                  <AppButton onClick={onLogout} className="inline-flex shrink-0 items-center justify-center gap-2 rounded-xl bg-panel px-5 py-3 text-xs font-bold text-rose-600 shadow-sm hover:bg-rose-600 hover:text-white">
-                    Sign out <Icon name="arrow" className="size-4" />
-                  </AppButton>
-                </div>
+                )}
               </div>
-              <div className="rounded-3xl bg-strong p-6 text-white sm:p-8">
-                <div className="grid size-11 place-items-center rounded-xl bg-white/10 text-brand-light"><Icon name="shield" /></div>
-                <h2 className="mt-5 text-lg font-extrabold">Portal permissions</h2>
-                <p className="mt-2 text-sm leading-relaxed text-white/60">
-                  {role === "student"
-                    ? "Your student account can view official notices, academics, clubs, and sports content."
-                    : "Your verified account can view campus content and publish posts for the community."}
-                </p>
-                <div className="mt-6 space-y-3 text-xs font-semibold">
-                  <p className="flex items-center gap-2"><Icon name="check" className="size-4 text-emerald-400" /> View all campus sections</p>
-                  <p className="flex items-center gap-2"><Icon name="check" className="size-4 text-emerald-400" /> Save important content</p>
-                  <p className={`flex items-center gap-2 ${role === "student" ? "text-white/35" : ""}`}><Icon name={role === "student" ? "close" : "check"} className={`size-4 ${role === "student" ? "" : "text-emerald-400"}`} /> Create and publish posts</p>
+
+              {role === "student" && profileError && activeProfileSection !== "Settings" && (
+                <p className="rounded-2xl bg-rose-50 px-4 py-3 text-xs font-bold text-rose-600">{profileError}</p>
+              )}
+
+              {role === "student" && activeProfileSection === "Overview" && (
+                <div className="grid gap-5 lg:grid-cols-[1.25fr_0.75fr]">
+                  <div className="rounded-3xl border border-line bg-panel p-6 shadow-sm">
+                    <div className="flex items-center justify-between gap-4">
+                      <div>
+                        <p className="text-[11px] font-bold uppercase tracking-wider text-brand">
+                          Overview
+                        </p>
+                        <h3 className="mt-1 text-lg font-extrabold text-navy">
+                          Campus identity
+                        </h3>
+                      </div>
+                      <div className="grid size-10 place-items-center rounded-xl bg-brand-soft text-brand">
+                        <Icon name="user" />
+                      </div>
+                    </div>
+                    <div className="mt-6 grid gap-3 sm:grid-cols-2">
+                      {[
+                        ["Name", profile.name],
+                        ["Roll number", profile.rollNumber ?? "—"],
+                        ["Academic year", profile.year ?? "—"],
+                        ["Department", profile.branch ?? "—"],
+                        ["Section", profile.section ?? "—"],
+                      ].map(([label, value]) => (
+                        <div key={label} className="rounded-2xl bg-surface p-4">
+                          <p className="text-[10px] font-bold uppercase tracking-wider text-muted">
+                            {label}
+                          </p>
+                          <p className="mt-2 break-words text-sm font-extrabold text-navy">
+                            {value}
+                          </p>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="rounded-3xl border border-line bg-panel p-6 shadow-sm">
+                    <p className="text-[11px] font-bold uppercase tracking-wider text-brand">
+                      Bio
+                    </p>
+                    <h3 className="mt-1 text-lg font-extrabold text-navy">
+                      About me
+                    </h3>
+                    <p className="mt-5 whitespace-pre-line text-sm leading-relaxed text-muted">
+                      {profile.bio ||
+                        "Add a short bio to introduce your interests, goals, and what you are exploring at Northwood University."}
+                    </p>
+                    <AppButton
+                      onClick={() => openProfileEditor("Overview")}
+                      className="mt-6 inline-flex items-center gap-2 rounded-xl bg-surface px-4 py-3 text-xs font-bold text-ink hover:bg-brand-soft hover:text-brand"
+                    >
+                      <Icon name="edit" className="size-4" /> Add bio
+                    </AppButton>
+                  </div>
+                  {profileSectionEditor("Overview")}
                 </div>
+              )}
+
+              {role === "student" && activeProfileSection === "Contact" && (
+                <div className="rounded-3xl border border-line bg-panel p-6 shadow-sm sm:p-8">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-brand">
+                    Contact
+                  </p>
+                  <h3 className="mt-1 text-xl font-extrabold text-navy">
+                    How people can reach you
+                  </h3>
+                  <div className="mt-6 grid gap-4 sm:grid-cols-2">
+                    {[
+                      ["Phone", profile.mobile || "Not added"],
+                      ["University email", profile.email],
+                      ["Personal email", profile.personalEmail || "Not added"],
+                    ].map(([label, value]) => (
+                      <div
+                        key={label}
+                        className="rounded-2xl border border-line bg-surface p-5"
+                      >
+                        <p className="text-[10px] font-bold uppercase tracking-wider text-muted">
+                          {label}
+                        </p>
+                        <p className="mt-2 break-words text-sm font-extrabold text-navy">
+                          {value}
+                        </p>
+                      </div>
+                    ))}
+                    <div className="rounded-2xl border border-line bg-surface p-5">
+                      <p className="text-[10px] font-bold uppercase tracking-wider text-muted">
+                        LinkedIn
+                      </p>
+                      {profile.linkedinUrl ? (
+                        <a
+                          href={profile.linkedinUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="mt-2 block break-all text-sm font-extrabold text-brand hover:underline"
+                        >
+                          {profile.linkedinUrl}
+                        </a>
+                      ) : (
+                        <p className="mt-2 text-sm font-extrabold text-navy">
+                          Not added
+                        </p>
+                      )}
+                    </div>
+                    <div className="rounded-2xl border border-line bg-surface p-5">
+                      <p className="text-[10px] font-bold uppercase tracking-wider text-muted">
+                        GitHub
+                      </p>
+                      {profile.githubUrl ? (
+                        <a
+                          href={profile.githubUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="mt-2 block break-all text-sm font-extrabold text-brand hover:underline"
+                        >
+                          {profile.githubUrl}
+                        </a>
+                      ) : (
+                        <p className="mt-2 text-sm font-extrabold text-navy">
+                          Not added
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                  <AppButton
+                    onClick={() => openProfileEditor("Contact")}
+                    className="mt-6 inline-flex items-center gap-2 rounded-xl bg-brand px-5 py-3 text-xs font-bold text-white hover:bg-brand-dark"
+                  >
+                    <Icon name="edit" className="size-4" /> Edit contact details
+                  </AppButton>
+                  {profileSectionEditor("Contact")}
+                </div>
+              )}
+
+              {role === "student" && activeProfileSection === "Skills" && (
+                <div className="grid gap-5 md:grid-cols-3">
+                  {[
+                    [
+                      "Technical skills",
+                      "Add tools, languages, and technologies you work with.",
+                      profile.technicalSkills ?? [],
+                    ],
+                    [
+                      "Interests",
+                      "Share topics and activities that keep you curious.",
+                      profile.interests ?? [],
+                    ],
+                    [
+                      "Domains",
+                      "Highlight the fields where you want to learn or contribute.",
+                      profile.domains ?? [],
+                    ],
+                  ].map(([title, description, items]) => (
+                    <article
+                      key={title}
+                      className="rounded-3xl border border-line bg-panel p-6 shadow-sm"
+                    >
+                      <div className="grid size-11 place-items-center rounded-xl bg-brand-soft text-brand">
+                        <Icon name="graduation" />
+                      </div>
+                      <h3 className="mt-5 text-base font-extrabold text-navy">
+                        {title}
+                      </h3>
+                      <p className="mt-2 text-sm leading-relaxed text-muted">
+                        {description}
+                      </p>
+                      <ProfileTagList items={items as string[]} empty="Not added yet" />
+                    </article>
+                  ))}
+                  <AppButton onClick={() => openProfileEditor("Skills")} className="inline-flex items-center justify-center gap-2 rounded-xl bg-brand px-5 py-3 text-xs font-bold text-white hover:bg-brand-dark md:col-span-3 md:justify-self-start">
+                    <Icon name="edit" className="size-4" /> Edit skills and interests
+                  </AppButton>
+                  {profileSectionEditor("Skills")}
+                </div>
+              )}
+
+              {role === "student" && activeProfileSection === "Projects" && (
+                <div className="rounded-3xl border border-line bg-panel p-6 shadow-sm sm:p-8">
+                  <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
+                    <div>
+                      <p className="text-[11px] font-bold uppercase tracking-wider text-brand">
+                        Projects
+                      </p>
+                      <h3 className="mt-1 text-xl font-extrabold text-navy">
+                        Current and past work
+                      </h3>
+                    </div>
+                  </div>
+                  {(profile.currentProjects?.length ?? 0) + (profile.pastProjects?.length ?? 0) > 0 ? (
+                    <div className="mt-7 grid gap-4 sm:grid-cols-2">
+                      {[
+                        ...(profile.currentProjects ?? []).map((title) => ({
+                          title,
+                          status: "Current",
+                          teammates: (profile.teammateProjects ?? []).includes(title),
+                        })),
+                        ...(profile.pastProjects ?? []).map((title) => ({
+                          title,
+                          status: "Past",
+                          teammates: false,
+                        })),
+                      ].map((project) => (
+                        <article key={`${project.status}-${project.title}`} className="rounded-2xl border border-line bg-surface p-5">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="rounded-full bg-panel px-3 py-1 text-[10px] font-bold text-brand shadow-sm">{project.status}</span>
+                            {project.teammates && <span className="rounded-full bg-emerald-50 px-3 py-1 text-[10px] font-bold text-emerald-700">Looking for teammates</span>}
+                          </div>
+                          <h4 className="mt-4 text-sm font-extrabold text-navy">{project.title}</h4>
+                        </article>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="mt-7 rounded-2xl border border-dashed border-line bg-surface px-6 py-12 text-center">
+                      <div className="mx-auto grid size-12 place-items-center rounded-2xl bg-panel text-brand shadow-sm"><Icon name="bookmark" /></div>
+                      <h4 className="mt-4 text-sm font-extrabold text-navy">No projects added yet</h4>
+                      <p className="mx-auto mt-2 max-w-md text-xs leading-relaxed text-muted">Showcase current work, completed projects, and opportunities that need teammates.</p>
+                    </div>
+                  )}
+                  <AppButton onClick={() => openProfileEditor("Projects")} className="mt-6 inline-flex items-center gap-2 rounded-xl bg-brand px-5 py-3 text-xs font-bold text-white hover:bg-brand-dark">
+                    <Icon name="edit" className="size-4" /> Edit projects
+                  </AppButton>
+                  {profileSectionEditor("Projects")}
+                </div>
+              )}
+
+              {role === "student" && activeProfileSection === "Resume" && (
+                <div className="rounded-3xl border border-line bg-panel p-6 shadow-sm sm:p-8">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-brand">
+                    Resume
+                  </p>
+                  <h3 className="mt-1 text-xl font-extrabold text-navy">
+                    Your latest resume
+                  </h3>
+                  {profile.resumePath ? (
+                    <div className="mt-6 flex flex-col gap-4 rounded-2xl border border-line bg-surface p-5 sm:flex-row sm:items-center">
+                      <div className="grid size-12 shrink-0 place-items-center rounded-xl bg-panel text-brand shadow-sm">
+                        <Icon name="upload" />
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-sm font-extrabold text-navy">
+                          {profile.resumeName ?? "Resume"}
+                        </p>
+                        <p className="mt-1 text-xs text-muted">
+                          Private file · Ready to preview
+                        </p>
+                      </div>
+                      <div className="flex gap-2">
+                        <AppButton
+                          onClick={() => profile.resumeUrl && window.open(profile.resumeUrl, "_blank", "noopener,noreferrer")}
+                          className="rounded-xl border border-line bg-panel px-4 py-2.5 text-xs font-bold text-ink hover:text-brand"
+                        >
+                          Preview
+                        </AppButton>
+                        <label className="cursor-pointer rounded-xl bg-brand px-4 py-2.5 text-xs font-bold text-white hover:bg-brand-dark">
+                          {uploadingProfileAsset === "resume" ? "Uploading..." : "Replace"}
+                          <input
+                            type="file"
+                            accept=".pdf,.doc,.docx"
+                            className="sr-only"
+                            onChange={(event) =>
+                              chooseResume(event.target.files?.[0])
+                            }
+                          />
+                        </label>
+                      </div>
+                    </div>
+                  ) : (
+                    <label className="mt-6 grid cursor-pointer place-items-center rounded-2xl border border-dashed border-brand/30 bg-brand-soft/35 px-6 py-12 text-center transition hover:border-brand hover:bg-brand-soft/60">
+                      <span className="grid size-12 place-items-center rounded-2xl bg-panel text-brand shadow-sm">
+                        <Icon name="upload" />
+                      </span>
+                      <span className="mt-4 text-sm font-extrabold text-navy">
+                        {uploadingProfileAsset === "resume" ? "Uploading resume..." : "Upload your resume"}
+                      </span>
+                      <span className="mt-2 text-xs text-muted">
+                        PDF, DOC, or DOCX
+                      </span>
+                      <input
+                        type="file"
+                        accept=".pdf,.doc,.docx"
+                        className="sr-only"
+                        onChange={(event) =>
+                          chooseResume(event.target.files?.[0])
+                        }
+                      />
+                    </label>
+                  )}
+                  <p className="mt-4 text-xs leading-relaxed text-muted">Your resume is stored privately and opened through a temporary secure preview link.</p>
+                </div>
+              )}
+
+              {role === "student" &&
+                activeProfileSection === "Achievements" && (
+                  <div className="grid gap-5 md:grid-cols-3">
+                    {[
+                      [
+                        "Hackathons",
+                        "Record participation, finalist positions, and winning builds.",
+                        profile.hackathons ?? [],
+                      ],
+                      [
+                        "Certifications",
+                        "Keep professional and course credentials together.",
+                        profile.certifications ?? [],
+                      ],
+                      [
+                        "Awards",
+                        "Celebrate academic, club, sports, and community recognition.",
+                        profile.awards ?? [],
+                      ],
+                    ].map(([title, description, items]) => (
+                      <article
+                        key={title}
+                        className="rounded-3xl border border-line bg-panel p-6 shadow-sm"
+                      >
+                        <div className="grid size-11 place-items-center rounded-xl bg-amber-50 text-amber-700">
+                          <Icon name="shield" />
+                        </div>
+                        <h3 className="mt-5 text-base font-extrabold text-navy">
+                          {title}
+                        </h3>
+                        <p className="mt-2 text-sm leading-relaxed text-muted">
+                          {description}
+                        </p>
+                        <ProfileTagList items={items as string[]} empty="Not added yet" />
+                      </article>
+                    ))}
+                    <AppButton onClick={() => openProfileEditor("Achievements")} className="inline-flex items-center justify-center gap-2 rounded-xl bg-brand px-5 py-3 text-xs font-bold text-white hover:bg-brand-dark md:col-span-3 md:justify-self-start">
+                      <Icon name="edit" className="size-4" /> Edit achievements
+                    </AppButton>
+                    {profileSectionEditor("Achievements")}
+                  </div>
+                )}
+
+              {role === "student" && activeProfileSection === "My Clubs" && (
+                <div className="rounded-3xl border border-line bg-panel p-6 shadow-sm sm:p-8">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-brand">
+                    My Clubs
+                  </p>
+                  <h3 className="mt-1 text-xl font-extrabold text-navy">
+                    Communities you belong to
+                  </h3>
+                  {(profile.clubs?.length ?? 0) > 0 ? (
+                    <div className="mt-7 grid gap-4 sm:grid-cols-2">
+                      {(profile.clubs ?? []).map((club) => (
+                        <div key={club} className="rounded-2xl border border-line bg-surface p-5">
+                          <div className="flex items-center justify-between gap-3">
+                            <div className="grid size-10 place-items-center rounded-xl bg-panel text-brand shadow-sm"><Icon name="users" /></div>
+                            {(profile.volunteerClubs ?? []).includes(club) && <span className="rounded-full bg-emerald-50 px-3 py-1 text-[10px] font-bold text-emerald-700">Volunteer</span>}
+                          </div>
+                          <h4 className="mt-4 text-sm font-extrabold text-navy">{club}</h4>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="mt-7 rounded-2xl border border-dashed border-line bg-surface px-6 py-12 text-center">
+                      <div className="mx-auto grid size-12 place-items-center rounded-2xl bg-panel text-brand shadow-sm"><Icon name="users" /></div>
+                      <h4 className="mt-4 text-sm font-extrabold text-navy">No club memberships yet</h4>
+                      <p className="mx-auto mt-2 max-w-md text-xs leading-relaxed text-muted">Add clubs you belong to and mark the ones where you volunteer.</p>
+                    </div>
+                  )}
+                  <div className="mt-5 flex flex-wrap gap-4">
+                    <AppButton onClick={() => openProfileEditor("My Clubs")} className="inline-flex items-center gap-2 text-xs font-bold text-brand hover:underline">
+                      <Icon name="edit" className="size-4" /> Edit my clubs
+                    </AppButton>
+                    <AppButton
+                      onClick={() => navigateToSection("Clubs")}
+                      className="inline-flex items-center gap-2 text-xs font-bold text-brand hover:underline"
+                    >
+                      Explore clubs <Icon name="arrow" className="size-4" />
+                    </AppButton>
+                  </div>
+                  {profileSectionEditor("My Clubs")}
+                </div>
+              )}
+
+              {role === "student" && activeProfileSection === "My Activity" && (
+                <div className="rounded-3xl border border-line bg-panel p-6 shadow-sm sm:p-8">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-brand">
+                    My Activity
+                  </p>
+                  <h3 className="mt-1 text-xl font-extrabold text-navy">
+                    Events and participation
+                  </h3>
+                  <div className="mt-7 grid gap-4 sm:grid-cols-2">
+                    {[
+                      [
+                        "Registered events",
+                        "Events you register for will appear here.",
+                        profile.registeredEvents ?? [],
+                      ],
+                      [
+                        "Attended events",
+                        "Your completed campus activities will build your history.",
+                        profile.attendedEvents ?? [],
+                      ],
+                    ].map(([title, description, items]) => (
+                      <div
+                        key={title}
+                        className="rounded-2xl border border-line bg-surface p-5"
+                      >
+                        <div className="grid size-10 place-items-center rounded-xl bg-panel text-brand shadow-sm">
+                          <Icon name="calendar" />
+                        </div>
+                        <h4 className="mt-4 text-sm font-extrabold text-navy">
+                          {title}
+                        </h4>
+                        <p className="mt-2 text-xs leading-relaxed text-muted">
+                          {description}
+                        </p>
+                        <ProfileTagList items={items as string[]} empty="No events added yet" />
+                      </div>
+                    ))}
+                  </div>
+                  <AppButton onClick={() => openProfileEditor("My Activity")} className="mt-6 inline-flex items-center gap-2 rounded-xl bg-brand px-5 py-3 text-xs font-bold text-white hover:bg-brand-dark">
+                    <Icon name="edit" className="size-4" /> Edit activity
+                  </AppButton>
+                  {profileSectionEditor("My Activity")}
+                </div>
+              )}
+
+              {role === "student" && activeProfileSection === "Settings" && (
+                <div className="grid gap-5 lg:grid-cols-[1.2fr_0.8fr]">
+                  <div className="rounded-3xl border border-line bg-panel p-6 shadow-sm sm:p-8">
+                    <p className="text-[11px] font-bold uppercase tracking-wider text-brand">Settings</p>
+                    <h3 className="mt-1 text-xl font-extrabold text-navy">Profile editing</h3>
+                    <p className="mt-5 text-sm leading-relaxed text-muted">Edit each group of information directly inside its respective profile section. Privacy and notification preferences remain here in Settings.</p>
+                    <AppButton onClick={() => openProfileEditor("Overview")} className="mt-6 inline-flex items-center gap-2 rounded-xl bg-brand px-5 py-3 text-xs font-bold text-white hover:bg-brand-dark">
+                      <Icon name="arrow" className="size-4" /> Go to Overview
+                    </AppButton>
+                  </div>
+                  <div className="space-y-5">
+                    <div className="rounded-3xl border border-line bg-panel p-6 shadow-sm">
+                      <p className="text-[11px] font-bold uppercase tracking-wider text-brand">
+                        Privacy
+                      </p>
+                      <h3 className="mt-1 text-base font-extrabold text-navy">
+                        Profile visibility
+                      </h3>
+                      <div className="mt-5 grid gap-2">
+                        {([
+                          [
+                            "campus",
+                            "Campus community",
+                            "Students, faculty, and volunteers can view your profile.",
+                          ],
+                          [
+                            "private",
+                            "Private",
+                            "Only your core identity is visible to other people.",
+                          ],
+                        ] as const).map(([value, label, description]) => (
+                          <AppButton
+                            key={value}
+                            onClick={() => {
+                              setProfileVisibility(value)
+                              void persistProfile({ profileVisibility: value })
+                            }}
+                            className={`rounded-2xl border p-4 text-left ${
+                              profileVisibility === value
+                                ? "border-brand bg-brand-soft/60"
+                                : "border-line bg-surface hover:border-brand/30"
+                            }`}
+                          >
+                            <span className="flex items-center gap-3 text-sm font-extrabold text-navy">
+                              <span
+                                className={`size-3 rounded-full border-2 ${
+                                  profileVisibility === value
+                                    ? "border-brand bg-brand"
+                                    : "border-slate-300"
+                                }`}
+                              />{" "}
+                              {label}
+                            </span>
+                            <span className="mt-2 block pl-6 text-xs leading-relaxed text-muted">
+                              {description}
+                            </span>
+                          </AppButton>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="rounded-3xl border border-line bg-panel p-6 shadow-sm">
+                      <div className="flex items-start justify-between gap-4">
+                        <div>
+                          <p className="text-[11px] font-bold uppercase tracking-wider text-brand">
+                            Notifications
+                          </p>
+                          <h3 className="mt-1 text-base font-extrabold text-navy">
+                            Profile updates
+                          </h3>
+                          <p className="mt-2 text-xs leading-relaxed text-muted">
+                            Receive notifications about club invitations,
+                            project requests, and profile activity.
+                          </p>
+                        </div>
+                        <AppButton
+                          label="Toggle profile notifications"
+                          onClick={() => {
+                            const nextValue = !profileNotifications
+                            setProfileNotifications(nextValue)
+                            void persistProfile({ profileNotifications: nextValue })
+                          }}
+                          className={`relative h-7 w-12 shrink-0 rounded-full ${
+                            profileNotifications ? "bg-brand" : "bg-slate-300"
+                          }`}
+                        >
+                          <span
+                            className={`absolute left-1 top-1 size-5 rounded-full bg-white shadow-sm transition-transform ${
+                              profileNotifications
+                                ? "translate-x-5"
+                                : "translate-x-0"
+                            }`}
+                          />
+                        </AppButton>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {role !== "student" && (
+                <div className="grid gap-5 lg:grid-cols-[1.2fr_0.8fr]">
+                  <div className="rounded-3xl border border-line bg-panel p-6 shadow-sm sm:p-8">
+                    <div className="mt-8 grid gap-4 border-t border-line pt-6 sm:grid-cols-2">
+                      <div className="rounded-2xl bg-surface p-4">
+                        <p className="text-[11px] font-bold uppercase tracking-wider text-muted">
+                          {role === "faculty" ? "Faculty ID" : "Volunteer ID"}
+                        </p>
+                        <p className="mt-2 text-sm font-extrabold text-navy">
+                          {profile.identifier}
+                        </p>
+                      </div>
+                      <div className="rounded-2xl bg-surface p-4">
+                        <p className="text-[11px] font-bold uppercase tracking-wider text-muted">
+                          Account status
+                        </p>
+                        <p className="mt-2 flex items-center gap-2 text-sm font-extrabold text-emerald-700">
+                          <span className="size-2 rounded-full bg-emerald-500" />{" "}
+                          Active and verified
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                  <div className="rounded-3xl bg-strong p-6 text-white sm:p-8">
+                    <div className="grid size-11 place-items-center rounded-xl bg-white/10 text-brand-light">
+                      <Icon name="shield" />
+                    </div>
+                    <h2 className="mt-5 text-lg font-extrabold">
+                      Portal permissions
+                    </h2>
+                    <p className="mt-2 text-sm leading-relaxed text-white/60">
+                      Your verified account can view campus content and publish
+                      posts for the community.
+                    </p>
+                    <div className="mt-6 space-y-3 text-xs font-semibold">
+                      <p className="flex items-center gap-2">
+                        <Icon
+                          name="check"
+                          className="size-4 text-emerald-400"
+                        />{" "}
+                        View all campus sections
+                      </p>
+                      <p className="flex items-center gap-2">
+                        <Icon
+                          name="check"
+                          className="size-4 text-emerald-400"
+                        />{" "}
+                        Save important content
+                      </p>
+                      <p className="flex items-center gap-2">
+                        <Icon
+                          name="check"
+                          className="size-4 text-emerald-400"
+                        />{" "}
+                        Create and publish posts
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <div className="flex flex-col justify-between gap-4 rounded-2xl border border-rose-100 bg-rose-50 p-4 sm:flex-row sm:items-center">
+                <div>
+                  <p className="text-sm font-extrabold text-navy">
+                    Sign out of CampusConnect
+                  </p>
+                  <p className="mt-1 text-xs text-muted">
+                    You’ll need to enter your portal credentials to return.
+                  </p>
+                </div>
+                <AppButton
+                  onClick={onLogout}
+                  className="inline-flex shrink-0 items-center justify-center gap-2 rounded-xl bg-panel px-5 py-3 text-xs font-bold text-rose-600 shadow-sm hover:bg-rose-600 hover:text-white"
+                >
+                  Sign out <Icon name="arrow" className="size-4" />
+                </AppButton>
               </div>
             </section>
           )}
-
         </div>
       </main>
 
@@ -1005,6 +2151,8 @@ function Dashboard({
             <p className="mt-0.5 text-xs text-muted">
               {publishedPost.includes("Section change")
                 ? "Administration will review your request."
+                : publishedPost.includes("Profile")
+                  ? "Your updated details are now visible across CampusConnect."
                 : publishedPost.includes("saved")
                   ? "Find it anytime in the Saved section."
                   : "Your campus audience can now view it."}
@@ -1120,56 +2268,46 @@ function Dashboard({
         </div>
       )}
 
-      {role === "student" && sectionRequestOpen && (
-        <div className="motion-overlay fixed inset-0 z-50 grid place-items-center bg-strong/60 p-5 backdrop-blur-sm" onClick={() => setSectionRequestOpen(false)}>
-          <div className="motion-dialog w-full max-w-lg rounded-3xl bg-panel p-7 shadow-2xl" onClick={(event) => event.stopPropagation()}>
-            <div className="flex items-start justify-between gap-4">
+      {role === "student" && subgroupModalOpen && selectedFinderGroup && (
+        <div className="motion-overlay fixed inset-0 z-50 bg-panel" onClick={() => setSubgroupModalOpen(false)}>
+          <div className="h-screen w-screen overflow-y-auto bg-panel" onClick={(event) => event.stopPropagation()}>
+            <div className="sticky top-0 z-10 flex items-start justify-between gap-4 border-b border-line bg-panel/95 px-6 py-5 backdrop-blur sm:px-10">
               <div>
-                <p className="text-xs font-bold uppercase tracking-wider text-brand">Student service request</p>
-                <h2 className="mt-1 text-2xl font-extrabold text-navy">Request a section change</h2>
-                <p className="mt-2 text-xs leading-relaxed text-muted">Submit your preferred class section for review by the academic administration.</p>
+                <p className="text-xs font-bold uppercase tracking-wider text-brand">{selectedFinderGroup}</p>
+                <h2 className="mt-1 text-2xl font-extrabold text-navy">Create a team</h2>
+                <p className="mt-2 text-xs leading-relaxed text-muted">Add a subgroup inside the selected Group Finder category.</p>
               </div>
-              <AppButton label="Close request" onClick={() => setSectionRequestOpen(false)} className="rounded-lg p-2 text-muted hover:bg-surface"><Icon name="close" /></AppButton>
+              <AppButton label="Close team creator" onClick={() => setSubgroupModalOpen(false)} className="rounded-lg p-2 text-muted hover:bg-surface"><Icon name="close" /></AppButton>
             </div>
-            <form
-              className="mt-7 space-y-5"
-              onSubmit={async (event) => {
-                event.preventDefault();
-                setSectionRequestError("");
-                try {
-                  await onSubmitSectionChangeRequest(requestedSection, sectionChangeReason.trim());
-                  setRequestedSection("");
-                  setSectionChangeReason("");
-                  setSectionRequestOpen(false);
-                  setPublishedPost("Section change request submitted");
-                } catch (error) {
-                  setSectionRequestError(error instanceof Error ? error.message : "Unable to submit this request.");
-                }
-              }}
-            >
+            <form onSubmit={submitFinderSubgroup} className="mx-auto max-w-4xl p-6 sm:p-10">
               <div className="grid gap-4 sm:grid-cols-2">
-                <div className="rounded-xl bg-surface px-4 py-3">
-                  <p className="text-[10px] font-bold uppercase tracking-wider text-muted">Current section</p>
-                  <p className="mt-1 text-sm font-extrabold text-navy">Section {profile.section ?? "—"}</p>
-                </div>
                 <label className="block">
-                  <span className="mb-2 block text-xs font-bold text-ink">Requested section</span>
-                  <select required value={requestedSection} onChange={(event) => setRequestedSection(event.target.value)} className="w-full rounded-xl border border-line bg-surface px-4 py-3 text-sm outline-none transition focus:border-brand focus:bg-panel focus:ring-4 focus:ring-brand-soft">
-                    <option value="" disabled>Select a section</option>
-                    {["A", "B", "C", "D", "E"].filter((section) => section !== profile.section).map((section) => (
-                      <option key={section}>{section}</option>
-                    ))}
-                  </select>
+                  <span className="mb-2 block text-xs font-bold text-ink">Team name</span>
+                  <input required maxLength={100} value={teamName} onChange={(event) => setTeamName(event.target.value)} placeholder="Enter a team name" className="w-full rounded-xl border border-line bg-surface px-4 py-3 text-sm outline-none focus:border-brand focus:bg-panel focus:ring-4 focus:ring-brand-soft" />
+                </label>
+                <label className="block">
+                  <span className="mb-2 block text-xs font-bold text-ink">Team lead name</span>
+                  <input required maxLength={100} value={teamLeadName} onChange={(event) => setTeamLeadName(event.target.value)} placeholder="Enter the team lead's name" className="w-full rounded-xl border border-line bg-surface px-4 py-3 text-sm outline-none focus:border-brand focus:bg-panel focus:ring-4 focus:ring-brand-soft" />
+                </label>
+                <label className="block sm:col-span-2">
+                  <span className="mb-2 block text-xs font-bold text-ink">Requirements</span>
+                  <textarea required maxLength={1000} rows={4} value={teamRequirements} onChange={(event) => setTeamRequirements(event.target.value)} placeholder="Skills, roles, or experience needed..." className="w-full resize-y rounded-xl border border-line bg-surface px-4 py-3 text-sm outline-none focus:border-brand focus:bg-panel focus:ring-4 focus:ring-brand-soft" />
+                </label>
+                <label className="block">
+                  <span className="mb-2 block text-xs font-bold text-ink">Team size</span>
+                  <input required type="number" min={2} max={50} value={teamSize} onChange={(event) => setTeamSize(event.target.value)} className="w-full rounded-xl border border-line bg-surface px-4 py-3 text-sm outline-none focus:border-brand focus:bg-panel focus:ring-4 focus:ring-brand-soft" />
+                </label>
+                <label className="block">
+                  <span className="mb-2 block text-xs font-bold text-ink">Remarks <span className="font-medium text-muted">(optional)</span></span>
+                  <textarea maxLength={1000} rows={3} value={teamRemarks} onChange={(event) => setTeamRemarks(event.target.value)} placeholder="Add any other details..." className="w-full resize-y rounded-xl border border-line bg-surface px-4 py-3 text-sm outline-none focus:border-brand focus:bg-panel focus:ring-4 focus:ring-brand-soft" />
                 </label>
               </div>
-              <label className="block">
-                <span className="mb-2 block text-xs font-bold text-ink">Reason for change <span className="font-medium text-muted">(optional)</span></span>
-                <textarea value={sectionChangeReason} onChange={(event) => setSectionChangeReason(event.target.value)} rows={4} placeholder="Briefly explain why you need to change your section..." className="w-full resize-none rounded-xl border border-line bg-surface px-4 py-3 text-sm outline-none transition placeholder:text-slate-400 focus:border-brand focus:bg-panel focus:ring-4 focus:ring-brand-soft" />
-              </label>
-              {sectionRequestError && <p className="rounded-xl bg-rose-50 px-4 py-3 text-xs font-semibold text-rose-600">{sectionRequestError}</p>}
-              <div className="flex flex-col-reverse gap-3 border-t border-line pt-5 sm:flex-row sm:justify-end">
-                <AppButton onClick={() => setSectionRequestOpen(false)} className="rounded-xl px-5 py-3 text-xs font-bold text-muted hover:bg-surface">Cancel</AppButton>
-                <AppButton type="submit" className="flex items-center justify-center gap-2 rounded-xl bg-brand px-6 py-3 text-xs font-bold text-white hover:bg-brand-dark">Submit request <Icon name="arrow" className="size-4" /></AppButton>
+              {finderGroupError && <p className="mt-4 rounded-xl bg-rose-50 px-4 py-3 text-xs font-semibold text-rose-600">{finderGroupError}</p>}
+              <div className="mt-6 flex flex-col-reverse gap-3 border-t border-line pt-5 sm:flex-row sm:justify-end">
+                <AppButton onClick={() => setSubgroupModalOpen(false)} className="rounded-xl px-5 py-3 text-xs font-bold text-muted hover:bg-surface">Cancel</AppButton>
+                <AppButton type="submit" disabled={creatingSubgroup} className="flex items-center justify-center gap-2 rounded-xl bg-brand px-6 py-3 text-xs font-bold text-white hover:bg-brand-dark disabled:cursor-not-allowed disabled:opacity-60">
+                  <Icon name="plus" className="size-4" /> {creatingSubgroup ? "Creating team..." : "Create team"}
+                </AppButton>
               </div>
             </form>
           </div>
@@ -1194,7 +2332,7 @@ function Dashboard({
                   </label>
                   <MultiSelect
                     label="Sections (optional — auto-detected)"
-                    options={role === "volunteer" ? ["Clubs", "Beyond Campus"] : ["Official", "Academics", "Clubs", "Sports", "Beyond Campus"]}
+                    options={role === "volunteer" ? ["Clubs", "Beyond Campus"] : ["Official", "Clubs", "Sports", "Beyond Campus"]}
                     selected={postSections}
                     onChange={setPostSections}
                     allLabel="Auto-detect sections"
@@ -1310,6 +2448,7 @@ function AuthPortal({ onAuthenticated, theme, onThemeChange }: { onAuthenticated
   const [showRegistrationPasswords, setShowRegistrationPasswords] = useState(false);
   const [loginIdentifier, setLoginIdentifier] = useState("");
   const [loginPassword, setLoginPassword] = useState("");
+  const [showLoginPassword, setShowLoginPassword] = useState(false);
   const [authError, setAuthError] = useState("");
   const [authMessage, setAuthMessage] = useState("");
   const [authSubmitting, setAuthSubmitting] = useState(false);
@@ -1327,6 +2466,7 @@ function AuthPortal({ onAuthenticated, theme, onThemeChange }: { onAuthenticated
     setAuthMessage("");
     setLoginIdentifier("");
     setLoginPassword("");
+    setShowLoginPassword(false);
     setShowRegistrationPasswords(false);
     if (nextRole !== "student") setStudentMode("login");
   };
@@ -1607,8 +2747,18 @@ function AuthPortal({ onAuthenticated, theme, onThemeChange }: { onAuthenticated
                         Password
                         {role === "student" && <AppButton onClick={() => void handlePasswordReset()} className="text-[11px] text-brand">Forgot password?</AppButton>}
                       </span>
-                      <input required value={loginPassword} onChange={(event) => setLoginPassword(event.target.value)} type="password" placeholder="Enter your password" className="w-full rounded-xl border border-line bg-surface px-4 py-3 text-sm outline-none transition placeholder:text-slate-400 focus:border-brand focus:bg-panel focus:ring-4 focus:ring-brand-soft" />
+                      <input required value={loginPassword} onChange={(event) => setLoginPassword(event.target.value)} type={role === "student" && showLoginPassword ? "text" : "password"} placeholder="Enter your password" className="w-full rounded-xl border border-line bg-surface px-4 py-3 text-sm outline-none transition placeholder:text-slate-400 focus:border-brand focus:bg-panel focus:ring-4 focus:ring-brand-soft" />
                     </label>
+                    {role === "student" && (
+                      <AppButton
+                        onClick={() => setShowLoginPassword((visible) => !visible)}
+                        label={showLoginPassword ? "Hide password" : "Show password"}
+                        className="flex w-fit items-center gap-2 rounded-lg px-1 py-1 text-xs font-bold text-brand hover:text-brand-dark"
+                      >
+                        <Icon name={showLoginPassword ? "eyeOff" : "eye"} className="size-4" />
+                        {showLoginPassword ? "Hide password" : "Show password"}
+                      </AppButton>
+                    )}
                   </>
                 )}
 
@@ -1648,7 +2798,6 @@ function AuthPortal({ onAuthenticated, theme, onThemeChange }: { onAuthenticated
 export default function App() {
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [sharedPosts, setSharedPosts] = useState<SharedPost[]>([]);
-  const [sectionChangeRequests, setSectionChangeRequests] = useState<SectionChangeRequest[]>([]);
   const [restoringSession, setRestoringSession] = useState(true);
   const [theme, setTheme] = useState<Theme>(() => {
     const savedTheme = localStorage.getItem("campusconnect-theme");
@@ -1667,28 +2816,15 @@ export default function App() {
   useEffect(() => {
     if (!profile) {
       setSharedPosts([]);
-      setSectionChangeRequests([]);
       return;
     }
     const refreshDashboardData = () => {
       getPosts<SharedPost>().then(setSharedPosts).catch((error) => console.error("Unable to load posts:", error));
-      if (profile.role === "faculty") {
-        getSectionChangeRequests<SectionChangeRequest>()
-          .then(setSectionChangeRequests)
-          .catch((error) => console.error("Unable to load section change requests:", error));
-      } else {
-        setSectionChangeRequests([]);
-      }
     };
     refreshDashboardData();
     const unsubscribe = subscribeToBackendChanges((scope) => {
       if (scope === "posts") {
         getPosts<SharedPost>().then(setSharedPosts).catch((error) => console.error("Unable to refresh posts:", error));
-      }
-      if (scope === "section-requests" && profile.role === "faculty") {
-        getSectionChangeRequests<SectionChangeRequest>()
-          .then(setSectionChangeRequests)
-          .catch((error) => console.error("Unable to refresh section change requests:", error));
       }
     });
     const refreshTimer = window.setInterval(refreshDashboardData, 60_000);
@@ -1744,20 +2880,27 @@ export default function App() {
               await deletePost(post.id);
               setSharedPosts((currentPosts) => currentPosts.filter((currentPost) => currentPost.id !== post.id));
             }}
-            sectionChangeRequests={sectionChangeRequests}
-            onSubmitSectionChangeRequest={async (requestedSection, reason) => {
-              const request = await createSectionChangeRequest<SectionChangeRequest>(requestedSection, reason);
-              setSectionChangeRequests((currentRequests) => [request, ...currentRequests]);
-              return request;
+            onGetFinderSubgroups={(parentGroup) => getGroupFinderSubgroups<FinderSubgroup>(parentGroup)}
+            onCreateFinderSubgroup={(input) => createGroupFinderSubgroup<FinderSubgroup>({ ...input, creatorId: profile.id })}
+            onRequestToJoinGroup={(subgroup) => requestToJoinGroup<GroupJoinRequest>({
+              subgroupId: subgroup.id,
+              parentGroup: subgroup.parentGroup,
+              teamName: subgroup.teamName,
+              teamLeaderId: subgroup.creatorId,
+              requesterId: profile.id,
+              requesterName: profile.name,
+              requesterEmail: profile.email,
+            })}
+            onGetGroupJoinRequests={() => getGroupJoinRequests<GroupJoinRequest>(profile.id)}
+            onUpdateProfile={async (input) => {
+              const updatedProfile = await updateStudentProfile(input);
+              setProfile(updatedProfile);
+              return updatedProfile;
             }}
-            onUpdateSectionChangeRequest={async (id, status) => {
-              const updatedRequest = await updateSectionChangeRequest<SectionChangeRequest>(id, status);
-              setSectionChangeRequests((currentRequests) => currentRequests.map((request) => request.id === id ? updatedRequest : request));
-            }}
-            onMarkSectionChangeRequestsRead={async () => {
-              await markSectionChangeRequestsRead();
-              const readAt = new Date().toISOString();
-              setSectionChangeRequests((currentRequests) => currentRequests.map((request) => request.readAt ? request : { ...request, readAt }));
+            onUploadProfileAsset={async (kind, file) => {
+              const updatedProfile = await uploadProfileAsset(kind, file);
+              setProfile(updatedProfile);
+              return updatedProfile;
             }}
           />
         )

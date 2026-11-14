@@ -13,6 +13,57 @@ export type UserProfile = {
   section?: string;
   year?: string;
   branch?: string;
+  bio?: string;
+  mobile?: string;
+  personalEmail?: string;
+  githubUrl?: string;
+  linkedinUrl?: string;
+  technicalSkills?: string[];
+  interests?: string[];
+  domains?: string[];
+  currentProjects?: string[];
+  pastProjects?: string[];
+  teammateProjects?: string[];
+  hackathons?: string[];
+  certifications?: string[];
+  awards?: string[];
+  clubs?: string[];
+  volunteerClubs?: string[];
+  registeredEvents?: string[];
+  attendedEvents?: string[];
+  profileVisibility?: "campus" | "private";
+  profileNotifications?: boolean;
+  photoPath?: string;
+  photoUrl?: string;
+  resumePath?: string;
+  resumeUrl?: string;
+  resumeName?: string;
+};
+
+export type StudentProfileUpdate = {
+  name: string;
+  year: string;
+  branch: string;
+  bio: string;
+  mobile: string;
+  personalEmail: string;
+  githubUrl: string;
+  linkedinUrl: string;
+  technicalSkills: string[];
+  interests: string[];
+  domains: string[];
+  currentProjects: string[];
+  pastProjects: string[];
+  teammateProjects: string[];
+  hackathons: string[];
+  certifications: string[];
+  awards: string[];
+  clubs: string[];
+  volunteerClubs: string[];
+  registeredEvents: string[];
+  attendedEvents: string[];
+  profileVisibility: "campus" | "private";
+  profileNotifications: boolean;
 };
 
 const apiUrl = `https://${projectId}.supabase.co/functions/v1/make-server-706caf0e`;
@@ -115,6 +166,138 @@ export async function restoreProfile() {
   } catch {
     localStorage.removeItem(sessionKey);
     return null;
+  }
+}
+
+export async function updateStudentProfile(input: StudentProfileUpdate) {
+  const result = await request<{ profile: UserProfile }>("/auth/profile", {
+    method: "PUT",
+    body: JSON.stringify(input),
+  });
+  return result.profile;
+}
+
+export async function uploadProfileAsset(kind: "photo" | "resume", file: File) {
+  const form = new FormData();
+  form.append("file", file);
+  const result = await request<{ profile: UserProfile }>(`/auth/profile/assets/${kind}`, {
+    method: "POST",
+    body: form,
+  });
+  return result.profile;
+}
+
+export async function getGroupFinderSubgroups<T>(parentGroup: string) {
+  const localSubgroups = readLocalGroupFinderSubgroups<T>().filter((subgroup) => {
+    return (subgroup as { parentGroup?: string }).parentGroup === parentGroup;
+  });
+  try {
+    const result = await request<{ subgroups: T[] }>(`/group-finder/subgroups?parent=${encodeURIComponent(parentGroup)}`);
+    const localIds = new Set(localSubgroups.map((subgroup) => (subgroup as { id?: string }).id));
+    return [...localSubgroups, ...result.subgroups.filter((subgroup) => !localIds.has((subgroup as { id?: string }).id))];
+  } catch (error) {
+    if (!(error instanceof Error) || error.message !== "The server could not complete this request.") throw error;
+    return localSubgroups;
+  }
+}
+
+export async function createGroupFinderSubgroup<T>(input: {
+  parentGroup: string;
+  teamName: string;
+  teamLeadName: string;
+  requirements: string;
+  size: number;
+  remarks: string;
+  creatorId?: string;
+}) {
+  try {
+    const result = await request<{ subgroup: T }>("/group-finder/subgroups", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+    return result.subgroup;
+  } catch (error) {
+    if (!(error instanceof Error) || error.message !== "The server could not complete this request.") throw error;
+    const subgroup = {
+      ...input,
+      id: crypto.randomUUID(),
+      creatorId: input.creatorId ?? "local",
+      createdAt: new Date().toISOString(),
+    } as T;
+    const subgroups = readLocalGroupFinderSubgroups<T>();
+    localStorage.setItem(localGroupFinderKey, JSON.stringify([subgroup, ...subgroups]));
+    return subgroup;
+  }
+}
+
+const localGroupFinderKey = "campusconnect-group-finder-subgroups";
+const localGroupJoinRequestsKey = "campusconnect-group-join-requests";
+
+function readLocalGroupFinderSubgroups<T>() {
+  try {
+    const stored = localStorage.getItem(localGroupFinderKey);
+    return stored ? JSON.parse(stored) as T[] : [];
+  } catch {
+    localStorage.removeItem(localGroupFinderKey);
+    return [];
+  }
+}
+
+export async function requestToJoinGroup<T>(input: {
+  subgroupId: string;
+  parentGroup: string;
+  teamName: string;
+  teamLeaderId: string;
+  requesterId: string;
+  requesterName: string;
+  requesterEmail: string;
+}) {
+  try {
+    const result = await request<{ joinRequest: T }>(`/group-finder/subgroups/${input.subgroupId}/join-requests`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+    return result.joinRequest;
+  } catch (error) {
+    if (!(error instanceof Error) || error.message !== "The server could not complete this request.") throw error;
+    const requests = readLocalGroupJoinRequests<T>();
+    const duplicate = requests.find((request) => {
+      const item = request as { subgroupId?: string; requesterId?: string; status?: string };
+      return item.subgroupId === input.subgroupId && item.requesterId === input.requesterId && item.status === "pending";
+    });
+    if (duplicate) return duplicate;
+    const joinRequest = {
+      ...input,
+      id: crypto.randomUUID(),
+      status: "pending",
+      createdAt: new Date().toISOString(),
+    } as T;
+    localStorage.setItem(localGroupJoinRequestsKey, JSON.stringify([joinRequest, ...requests]));
+    return joinRequest;
+  }
+}
+
+export async function getGroupJoinRequests<T>(teamLeaderId: string) {
+  const localRequests = readLocalGroupJoinRequests<T>().filter((request) => {
+    return (request as { teamLeaderId?: string }).teamLeaderId === teamLeaderId;
+  });
+  try {
+    const result = await request<{ requests: T[] }>("/group-finder/join-requests");
+    const localIds = new Set(localRequests.map((request) => (request as { id?: string }).id));
+    return [...localRequests, ...result.requests.filter((request) => !localIds.has((request as { id?: string }).id))];
+  } catch (error) {
+    if (!(error instanceof Error) || error.message !== "The server could not complete this request.") throw error;
+    return localRequests;
+  }
+}
+
+function readLocalGroupJoinRequests<T>() {
+  try {
+    const stored = localStorage.getItem(localGroupJoinRequestsKey);
+    return stored ? JSON.parse(stored) as T[] : [];
+  } catch {
+    localStorage.removeItem(localGroupJoinRequestsKey);
+    return [];
   }
 }
 
