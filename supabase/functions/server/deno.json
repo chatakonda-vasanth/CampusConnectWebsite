@@ -1,0 +1,8 @@
+{
+  "imports": {
+    "@supabase/supabase-js": "jsr:@supabase/supabase-js@2.49.8",
+    "hono": "npm:hono@5.0.4",
+    "hono/cors": "npm:hono@5.0.4/cors",
+    "hono/logger": "npm:hono@5.0.4/logger"
+  }
+}
