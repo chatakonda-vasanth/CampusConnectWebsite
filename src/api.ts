@@ -66,6 +66,7 @@ export type StudentProfileUpdate = {
 
 const apiUrl = `https://${projectId}.supabase.co/functions/v1/make-server-706caf0e`
 const legacySessionKey = "campusconnect-session"
+const refreshSessionKey = "campusconnect-session-refresh"
 const realtimeClient = createClient(
   `https://${projectId}.supabase.co`,
   publicAnonKey,
@@ -93,23 +94,42 @@ export class ApiError extends Error {
   }
 }
 
-let refreshPromise: Promise<StoredSession> | null = null
+let pendingRefresh: {
+  token: string
+  generation: number
+  promise: Promise<StoredSession>
+} | null = null
 let activeSession: StoredSession | null = null
+let sessionGeneration = 0
 localStorage.removeItem(legacySessionKey)
+sessionStorage.removeItem(legacySessionKey)
 
 function getSession(): StoredSession | null {
   return activeSession
 }
 
 function saveSession(session: StoredSession) {
+  sessionStorage.setItem(refreshSessionKey, session.refreshToken)
   activeSession = session
 }
 
+function clearSession() {
+  sessionGeneration += 1
+  activeSession = null
+  pendingRefresh = null
+  sessionStorage.removeItem(refreshSessionKey)
+}
+
 async function refreshStoredSession(refreshToken: string) {
-  if (!refreshPromise) {
-    refreshPromise = (async () => {
+  const generation = sessionGeneration
+  if (
+    pendingRefresh?.token !== refreshToken ||
+    pendingRefresh.generation !== generation
+  ) {
+    const promise = (async () => {
       const response = await fetch(`${apiUrl}/auth/refresh`, {
         method: "POST",
+        signal: AbortSignal.timeout(10_000),
         headers: {
           "Content-Type": "application/json",
           apikey: publicAnonKey,
@@ -126,12 +146,16 @@ async function refreshStoredSession(refreshToken: string) {
       }
       if (
         typeof payload.accessToken !== "string" ||
-        typeof payload.refreshToken !== "string"
+        !payload.accessToken ||
+        typeof payload.refreshToken !== "string" ||
+        !payload.refreshToken
       ) {
         throw new ApiError("Unable to refresh your session.", 500)
       }
-      const currentSession = getSession()
-      if (!currentSession || currentSession.refreshToken !== refreshToken) {
+      if (
+        sessionGeneration !== generation ||
+        sessionStorage.getItem(refreshSessionKey) !== refreshToken
+      ) {
         throw new ApiError("The active session changed while refreshing.", 409)
       }
       const refreshedSession = {
@@ -141,10 +165,11 @@ async function refreshStoredSession(refreshToken: string) {
       saveSession(refreshedSession)
       return refreshedSession
     })().finally(() => {
-      refreshPromise = null
+      if (pendingRefresh?.promise === promise) pendingRefresh = null
     })
+    pendingRefresh = { token: refreshToken, generation, promise }
   }
-  return refreshPromise
+  return pendingRefresh.promise
 }
 
 async function request<T>(
@@ -153,6 +178,7 @@ async function request<T>(
   authenticated = true,
 ): Promise<T> {
   const session = getSession()
+  const generation = sessionGeneration
   const headers = new Headers(options.headers)
   if (!(options.body instanceof FormData))
     headers.set("Content-Type", "application/json")
@@ -169,15 +195,38 @@ async function request<T>(
   }
 
   let response = await fetch(`${apiUrl}${path}`, { ...options, headers })
-  if (authenticated && response.status === 401 && session?.refreshToken) {
+  if (
+    authenticated &&
+    response.status === 401 &&
+    session &&
+    activeSession &&
+    sessionGeneration === generation
+  ) {
+    let retrySession = activeSession
     try {
-      const refreshedSession = await refreshStoredSession(session.refreshToken)
-      headers.set("Authorization", `Bearer ${refreshedSession.accessToken}`)
+      if (retrySession === session)
+        retrySession = await refreshStoredSession(session.refreshToken)
+      if (sessionGeneration !== generation)
+        throw new ApiError("The active session changed while refreshing.", 409)
+      headers.set("Authorization", `Bearer ${retrySession.accessToken}`)
       response = await fetch(`${apiUrl}${path}`, { ...options, headers })
     } catch (error) {
-      if (error instanceof ApiError && error.status === 401)
-        activeSession = null
+      if (
+        error instanceof ApiError &&
+        error.status === 401 &&
+        activeSession === retrySession &&
+        sessionGeneration === generation
+      ) {
+        clearSession()
+      }
       throw error
+    }
+    if (
+      response.status === 401 &&
+      activeSession === retrySession &&
+      sessionGeneration === generation
+    ) {
+      clearSession()
     }
   }
 
@@ -226,6 +275,7 @@ export async function login(
     },
     false,
   )
+  sessionGeneration += 1
   saveSession({
     accessToken: result.accessToken,
     refreshToken: result.refreshToken,
@@ -260,13 +310,31 @@ export async function completePasswordReset(
 }
 
 export async function restoreProfile() {
-  if (!getSession()) return null
+  const refreshToken = sessionStorage.getItem(refreshSessionKey)
+  if (!refreshToken) return null
+  const generation = sessionGeneration
+  const session = getSession()
   try {
-    const result = await request<{ profile: UserProfile }>("/auth/me")
+    const result = session
+      ? await request<{ profile: UserProfile }>("/auth/me", {
+          signal: AbortSignal.timeout(10_000),
+        })
+      : await request<{ profile: UserProfile }>(
+          "/auth/me",
+          {
+            headers: {
+              Authorization: `Bearer ${(await refreshStoredSession(refreshToken)).accessToken}`,
+            },
+            signal: AbortSignal.timeout(10_000),
+          },
+          false,
+        )
+    if (sessionGeneration !== generation)
+      throw new ApiError("The active session changed while restoring.", 409)
     return result.profile
   } catch (error) {
     if (error instanceof ApiError && error.status === 401) {
-      activeSession = null
+      if (sessionGeneration === generation) clearSession()
       return null
     }
     throw error
@@ -431,11 +499,16 @@ export async function markNotificationsRead(ids: string[]) {
 }
 
 export function logout() {
-  activeSession = null
-  for (let index = localStorage.length - 1; index >= 0; index -= 1) {
-    const key = localStorage.key(index)
-    if (key?.startsWith("campusconnect-") && key !== "campusconnect-theme") {
-      localStorage.removeItem(key)
+  clearSession()
+  for (const storage of [sessionStorage, localStorage]) {
+    for (let index = storage.length - 1; index >= 0; index -= 1) {
+      const key = storage.key(index)
+      if (
+        key?.startsWith("campusconnect-") &&
+        (storage !== localStorage || key !== "campusconnect-theme")
+      ) {
+        storage.removeItem(key)
+      }
     }
   }
 }

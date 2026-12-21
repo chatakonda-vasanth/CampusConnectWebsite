@@ -592,6 +592,7 @@ export type SharedPost = {
   targetClassSections?: string[]
   attachmentPaths?: string[]
   heroPath?: string
+  legacy?: boolean
 }
 
 export type FinderSubgroup = {
@@ -1434,30 +1435,38 @@ export default function App() {
     localStorage.setItem("campusconnect-theme", theme)
   }, [theme])
 
-  const restoreSession = async () => {
+  const restoreSession = async (isCurrent = () => true) => {
     setRestoringSession(true)
     setSessionRestoreError("")
     try {
-      setProfile(await restoreProfile())
+      const restoredProfile = await restoreProfile()
+      if (isCurrent()) setProfile(restoredProfile)
     } catch {
-      setSessionRestoreError(
-        "CampusConnect could not reach the server. Your session is still saved. Check your connection and try again.",
-      )
+      if (isCurrent()) {
+        setSessionRestoreError(
+          "CampusConnect could not reach the server. Your session is still saved. Check your connection and try again.",
+        )
+      }
     } finally {
-      setRestoringSession(false)
+      if (isCurrent()) setRestoringSession(false)
     }
   }
 
   useEffect(() => {
-    void restoreSession()
+    let current = true
+    void restoreSession(() => current)
+    return () => {
+      current = false
+    }
   }, [])
 
   useEffect(() => {
     if (!profile) return
+    let cancelled = false
     const refreshSignedProfileUrls = async () => {
       try {
         const refreshedProfile = await restoreProfile()
-        setProfile(refreshedProfile)
+        if (!cancelled) setProfile(refreshedProfile)
       } catch {
         // Keep the verified profile and retry later when refresh fails transiently.
       }
@@ -1472,6 +1481,7 @@ export default function App() {
     }
     document.addEventListener("visibilitychange", refreshWhenVisible)
     return () => {
+      cancelled = true
       window.clearInterval(refreshTimer)
       document.removeEventListener("visibilitychange", refreshWhenVisible)
     }
@@ -1526,7 +1536,7 @@ export default function App() {
           <div className="mx-auto grid size-12 place-items-center rounded-2xl bg-brand text-white">
             <Icon name="graduation" />
           </div>
-          <p className="mt-4 text-sm font-bold text-muted">
+          <p role="status" className="mt-4 text-sm font-bold text-muted">
             Restoring your secure session...
           </p>
         </div>

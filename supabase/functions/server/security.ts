@@ -94,6 +94,28 @@ export function isValidPostAttachmentPath(
   )
 }
 
+export function isLegacyPostAttachmentPath(path: unknown): path is string {
+  return (
+    typeof path === "string" &&
+    /^[^/]+\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-[a-z0-9._-]+$/i.test(
+      path,
+    )
+  )
+}
+
+export function canRemoveLegacyPostAttachment(
+  path: unknown,
+  authorId: string,
+): path is string {
+  return (
+    isLegacyPostAttachmentPath(path) &&
+    path.startsWith(`${authorId}/`) &&
+    !path.startsWith("profiles/") &&
+    !path.includes("..") &&
+    !path.includes("\\")
+  )
+}
+
 export function isValidProfileAssetPath(
   path: unknown,
   ownerId: string,
@@ -117,40 +139,30 @@ export function canPublishPostSections(role: SecurityRole, sections: string[]) {
 }
 
 export function extractValidatedHttpLinks(description: string) {
-  if (/\b(?:javascript|data|vbscript):/i.test(description)) {
-    throw new Error("INVALID_LINK")
-  }
-  const schemePattern = /\b([a-z][a-z0-9+.-]*):(?:\/\/)?[^\s<>"']+/gi
-  for (const match of description.matchAll(schemePattern)) {
-    const scheme = match[1]?.toLowerCase()
+  const links = new Set<string>()
+  for (const token of description.split(/\s+/)) {
     if (
-      (scheme !== "http" && scheme !== "https") ||
-      !/^https?:\/\//i.test(match[0])
+      /^(?:javascript|data|vbscript|file|blob):/i.test(token) ||
+      (/^[a-z][a-z0-9+.-]*:\/\//i.test(token) && !/^https?:\/\//i.test(token))
     ) {
       throw new Error("INVALID_LINK")
     }
+    if (!/^(?:https?:\/\/|www\.)/i.test(token)) continue
+    const cleaned = token.replace(/[),.!?;:]+$/, "")
+    const href = /^www\./i.test(cleaned) ? `https://${cleaned}` : cleaned
+    if (href.length > 300) throw new Error("INVALID_LINK")
+    try {
+      const url = new URL(href)
+      if (url.protocol !== "http:" && url.protocol !== "https:") {
+        throw new Error("INVALID_LINK")
+      }
+      links.add(url.href)
+    } catch {
+      throw new Error("INVALID_LINK")
+    }
+    if (links.size > 10) throw new Error("INVALID_LINK")
   }
-  const matches = description.match(/(?:https?:\/\/|www\.)[^\s<>"']+/gi) ?? []
-  const links = [
-    ...new Set(
-      matches.map((match) => {
-        const cleaned = match.replace(/[),.!?;:]+$/, "")
-        const href = cleaned.startsWith("www.") ? `https://${cleaned}` : cleaned
-        if (href.length > 300) throw new Error("INVALID_LINK")
-        try {
-          const url = new URL(href)
-          if (url.protocol !== "http:" && url.protocol !== "https:") {
-            throw new Error("INVALID_LINK")
-          }
-          return url.toString()
-        } catch {
-          throw new Error("INVALID_LINK")
-        }
-      }),
-    ),
-  ]
-  if (links.length > 10) throw new Error("INVALID_LINK")
-  return links
+  return [...links]
 }
 
 export function enforcePostWritePolicy(input: PostWritePolicyInput) {

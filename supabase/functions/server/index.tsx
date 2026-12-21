@@ -5,8 +5,11 @@ import { logger } from "npm:hono/logger"
 import * as kv from "./kv_store.tsx"
 import {
   SecurityPolicyError,
+  canRemoveLegacyPostAttachment,
   enforcePostWritePolicy,
+  extractValidatedHttpLinks,
   filterPostsForViewer,
+  isLegacyPostAttachmentPath,
   isValidPostAttachmentPath,
   isValidProfileAssetPath,
   preserveProtectedStudentIdentity,
@@ -134,19 +137,10 @@ function sanitizeText(value: unknown) {
 }
 
 function assertSafeLinks(text: string) {
-  if (/\b(?:javascript|data|vbscript):/i.test(text)) throw new ValidationError()
-  const schemePattern = /\b([a-z][a-z0-9+.-]*):(?:\/\/)?[^\s<>"']+/gi
-  for (const match of text.matchAll(schemePattern)) {
-    const scheme = match[1]?.toLowerCase()
-    if (scheme !== "http" && scheme !== "https") throw new ValidationError()
-    if (!/^https?:\/\//i.test(match[0])) throw new ValidationError()
-    try {
-      const url = new URL(match[0].replace(/[),.!?;]+$/, ""))
-      if (url.protocol !== "http:" && url.protocol !== "https:")
-        throw new ValidationError()
-    } catch {
-      throw new ValidationError()
-    }
+  try {
+    extractValidatedHttpLinks(text)
+  } catch {
+    throw new ValidationError()
   }
 }
 
@@ -290,8 +284,13 @@ async function getAuthenticatedProfile(c: any): Promise<Profile | null> {
   const token = c.req.header("Authorization")?.replace(/^Bearer\s+/i, "")
   if (!token) return null
   const { data, error } = await admin().auth.getUser(token)
+  if (isTransientAuthError(error)) throw error
   if (error || !data.user) return null
   return (await kv.get(`profile:${data.user.id}`)) as Profile | null
+}
+
+function isTransientAuthError(error: { status?: number } | null) {
+  return error !== null && (error.status === 0 || (error.status ?? 0) >= 500)
 }
 
 async function requireRole(
@@ -370,6 +369,35 @@ async function removePostUploads(attachmentPaths: string[], ownerId: string) {
   if (error) return false
   await kv.mdel(attachmentPaths.map((path) => `post-upload:${path}`))
   return true
+}
+
+async function getLegacyPostAttachmentPaths(
+  post: any,
+  author: Profile,
+): Promise<string[] | null> {
+  if (
+    author.role === "student" ||
+    post.authorId !== author.id ||
+    !Array.isArray(post.attachmentPaths) ||
+    post.attachmentPaths.length > maxPostAttachments ||
+    !post.attachmentPaths.some(isLegacyPostAttachmentPath)
+  ) {
+    return null
+  }
+  const paths = new Set<string>(
+    post.attachmentPaths.filter((path: unknown) => typeof path === "string"),
+  )
+  if (typeof post.heroPath === "string" && post.heroPath) paths.add(post.heroPath)
+  const records = await kv.mget([...paths].map((path) => `post-upload:${path}`))
+  if (records.length > 0) return null
+  // Only flat, author-owned legacy attachment keys may be removed.
+  return [
+    ...new Set<string>(
+      post.attachmentPaths.filter((path: unknown) =>
+        canRemoveLegacyPostAttachment(path, author.id),
+      ),
+    ),
+  ]
 }
 
 async function enforceRateLimit(key: string, limit: number, windowMs: number) {
@@ -711,8 +739,7 @@ app.post(`${route}/auth/refresh`, async (c) => {
       refresh_token: refreshToken,
     })
     if (error || !data.session || !data.user) {
-      const status =
-        typeof error?.status === "number" && error.status >= 500 ? 500 : 401
+      const status = isTransientAuthError(error) ? 500 : 401
       return errorResponse(
         c,
         status === 401
@@ -1403,10 +1430,12 @@ app.get(`${route}/profiles/:id`, async (c) => {
   const {
     email: _email,
     identifier: _identifier,
+    rollNumber: _rollNumber,
     mobile: _mobile,
     personalEmail: _personalEmail,
     resumePath: _resumePath,
     resumeUrl: _resumeUrl,
+    resumeName: _resumeName,
     photoPath: _photoPath,
     ...publicProfile
   } = requested
@@ -1477,7 +1506,24 @@ app.get(`${route}/posts`, async (c) => {
             error instanceof InvalidPostStoragePathError ||
             error instanceof ValidationError
           ) {
-            return null
+            if (
+              (await getLegacyPostAttachmentPaths(post, authorization)) === null
+            )
+              return null
+            const {
+              attachmentPaths: _attachmentPaths,
+              heroPath: _heroPath,
+              heroImage: _heroImage,
+              links: _links,
+              ...safePost
+            } = post
+            return {
+              ...safePost,
+              legacy: true,
+              attachmentCount: 0,
+              heroImage: "",
+              links: [],
+            }
           }
           throw error
         }
@@ -1684,28 +1730,38 @@ app.delete(`${route}/posts/:id`, async (c) => {
       403,
     )
   }
-  let attachmentPaths: string[]
   try {
-    attachmentPaths = validatePostStoragePaths(post, profile.id).attachmentPaths
-    await validatePostAttachmentRecords(attachmentPaths, profile.id, id)
-  } catch (error) {
-    if (
-      error instanceof InvalidPostStoragePathError ||
-      error instanceof ValidationError
-    ) {
-      return errorResponse(c, "Post data is invalid.", 400)
+    try {
+      const { attachmentPaths } = validatePostStoragePaths(post, profile.id)
+      await validatePostAttachmentRecords(attachmentPaths, profile.id, id)
+      if (!(await removePostUploads(attachmentPaths, profile.id))) {
+        return errorResponse(c, "Unable to delete this post.", 500)
+      }
+    } catch (error) {
+      if (
+        !(error instanceof InvalidPostStoragePathError) &&
+        !(error instanceof ValidationError)
+      ) {
+        throw error
+      }
+      const legacyPaths = await getLegacyPostAttachmentPaths(post, profile)
+      if (legacyPaths === null)
+        return errorResponse(c, "Post data is invalid.", 400)
+      if (legacyPaths.length > 0) {
+        const { error: storageError } = await admin()
+          .storage.from(attachmentBucket)
+          .remove(legacyPaths)
+        if (storageError)
+          return errorResponse(c, "Unable to delete this post.", 500)
+      }
     }
-    console.log("Post delete validation error")
+    await kv.del(`post:${id}`)
+    await broadcastChange("posts")
+    return c.json({ success: true })
+  } catch (error) {
+    console.log("Post delete error")
     return errorResponse(c, "Unable to delete this post.", 500)
   }
-  if (attachmentPaths.length > 0) {
-    if (!(await removePostUploads(attachmentPaths, profile.id))) {
-      return errorResponse(c, "Unable to delete this post.", 500)
-    }
-  }
-  await kv.del(`post:${id}`)
-  await broadcastChange("posts")
-  return c.json({ success: true })
 })
 
 app.post(`${route}/uploads`, async (c) => {

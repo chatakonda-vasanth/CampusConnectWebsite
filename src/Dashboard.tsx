@@ -1509,6 +1509,11 @@ export default function Dashboard({
                           <p className="mt-2 line-clamp-3 break-words text-xs leading-relaxed text-muted">
                             {post.description}
                           </p>
+                          {post.legacy && post.authorId === profile.id && (
+                            <p className="mt-2 text-xs font-bold text-muted">
+                              Old post - attachments unavailable
+                            </p>
+                          )}
                           <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-line pt-4">
                             <span className="text-[11px] font-bold text-muted">
                               Posted by{" "}
@@ -1533,13 +1538,15 @@ export default function Dashboard({
                     </AppButton>
                     {role !== "student" && post.authorId === profile.id && (
                       <div className="absolute right-4 top-4 z-10 flex gap-2">
-                        <AppButton
-                          label={`Edit ${post.title}`}
-                          onClick={() => editPost(post)}
-                          className="flex items-center gap-1.5 rounded-lg border border-line bg-panel px-2.5 py-2 text-[10px] font-bold text-brand shadow-sm hover:border-brand hover:bg-brand-soft"
-                        >
-                          <Icon name="edit" className="size-3.5" /> Edit
-                        </AppButton>
+                        {!post.legacy && (
+                          <AppButton
+                            label={`Edit ${post.title}`}
+                            onClick={() => editPost(post)}
+                            className="flex items-center gap-1.5 rounded-lg border border-line bg-panel px-2.5 py-2 text-[10px] font-bold text-brand shadow-sm hover:border-brand hover:bg-brand-soft"
+                          >
+                            <Icon name="edit" className="size-3.5" /> Edit
+                          </AppButton>
+                        )}
                         <AppButton
                           label={`Delete ${post.title}`}
                           onClick={() => {

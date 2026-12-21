@@ -1,8 +1,11 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import {
+  canRemoveLegacyPostAttachment,
   enforcePostWritePolicy,
+  extractValidatedHttpLinks,
   filterPostsForViewer,
+  isLegacyPostAttachmentPath,
   isValidProfileAssetPath,
   preserveProtectedStudentIdentity,
   requirePostOwner,
@@ -148,5 +151,65 @@ test("javascript links are rejected by the post policy layer", () => {
         heroPath: "",
       }),
     /INVALID_POST/,
+  )
+})
+
+test("only leading link schemes are checked in whitespace-separated tokens", () => {
+  for (const text of ["Venue:Auditorium", "Time:10:00", "Note:bring ID"]) {
+    assert.deepEqual(extractValidatedHttpLinks(text), [])
+  }
+  assert.deepEqual(extractValidatedHttpLinks("https://example.com/a"), [
+    "https://example.com/a",
+  ])
+  assert.deepEqual(
+    extractValidatedHttpLinks("See WWW.example.com/a, or info:https://ignored"),
+    ["https://www.example.com/a"],
+  )
+
+  for (const text of [
+    "javascript:alert(1)",
+    "JaVaScRiPt:alert(1)",
+    "click data:text/html,x",
+    "ftp://example.com",
+    "file:///etc/passwd",
+    "blob:https://example.com/id",
+    "vbscript:msgbox(1)",
+    "https://",
+  ]) {
+    assert.throws(() => extractValidatedHttpLinks(text), /INVALID_LINK/)
+  }
+})
+
+test("post URLs still enforce the link count and length limits", () => {
+  const links = Array.from({ length: 11 }, (_, i) => `https://example.com/${i}`)
+  const allowedLinks = links.slice(0, 10).join(" ")
+  const tooManyLinks = links.join(" ")
+  assert.equal(extractValidatedHttpLinks(allowedLinks).length, 10)
+  assert.throws(() => extractValidatedHttpLinks(tooManyLinks), /INVALID_LINK/)
+  const url = `https://example.com/${"a".repeat(280)}`
+  assert.deepEqual(extractValidatedHttpLinks(url), [url])
+  assert.throws(() => extractValidatedHttpLinks(`${url}a`), /INVALID_LINK/)
+})
+
+test("legacy cleanup is limited to flat, safe paths owned by the author", () => {
+  const owner = "faculty-a"
+  const file = "482214ab-06a3-4304-bbda-1b69699b6950-flyer.pdf"
+  assert.equal(isLegacyPostAttachmentPath(`${owner}/${file}`), true)
+  assert.equal(canRemoveLegacyPostAttachment(`${owner}/${file}`, owner), true)
+  for (const path of [
+    `faculty-other/${file}`,
+    `faculty-ab/${file}`,
+    `profiles/${owner}/${file}`,
+    `${owner}/../faculty-other/${file}`,
+    `${owner}/${file}..`,
+    `${owner}\\other/${file}`,
+    `${owner}/${file}\\other`,
+    `${owner}/post-attachments/${file}`,
+  ]) {
+    assert.equal(canRemoveLegacyPostAttachment(path, owner), false)
+  }
+  assert.equal(
+    canRemoveLegacyPostAttachment(`profiles/${file}`, "profiles"),
+    false,
   )
 })
