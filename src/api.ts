@@ -100,6 +100,7 @@ let pendingRefresh: {
   promise: Promise<StoredSession>
 } | null = null
 let activeSession: StoredSession | null = null
+let teamRealtime: typeof realtimeClient | null = null
 let sessionGeneration = 0
 localStorage.removeItem(legacySessionKey)
 sessionStorage.removeItem(legacySessionKey)
@@ -111,11 +112,16 @@ function getSession(): StoredSession | null {
 function saveSession(session: StoredSession) {
   sessionStorage.setItem(refreshSessionKey, session.refreshToken)
   activeSession = session
+  void teamRealtime?.realtime
+    .setAuth(session.accessToken)
+    .catch(() => undefined)
 }
 
 function clearSession() {
   sessionGeneration += 1
   activeSession = null
+  void teamRealtime?.realtime.disconnect()
+  teamRealtime = null
   pendingRefresh = null
   sessionStorage.removeItem(refreshSessionKey)
 }
@@ -371,6 +377,99 @@ export async function getGroupFinderSubgroups<T>(
     `/group-finder/subgroups?parent=${encodeURIComponent(parentGroup)}`,
   )
   return result.subgroups
+}
+
+export type TeamMessage = {
+  id: string
+  body: string
+  createdAt: string
+  own: boolean
+  senderName: string
+}
+
+type TeamMessagePage = {
+  messages: TeamMessage[]
+  nextBefore: string | null
+}
+
+function teamMessagesPath(teamId: string) {
+  return `/group-finder/subgroups/${encodeURIComponent(teamId)}/messages`
+}
+
+export function getTeamMessages(teamId: string, before?: string) {
+  const query = before ? `?before=${encodeURIComponent(before)}` : ""
+  return request<TeamMessagePage>(`${teamMessagesPath(teamId)}${query}`, {
+    signal: AbortSignal.timeout(10_000),
+  })
+}
+
+export async function sendTeamMessage(teamId: string, body: string) {
+  const path = teamMessagesPath(teamId)
+  const result = await request<{ message: TeamMessage }>(path, {
+    method: "POST",
+    body: JSON.stringify({ body }),
+  })
+  return result.message
+}
+
+export type TeamCallMode = "voice" | "video"
+
+type TeamCallStatus = {
+  mode: TeamCallMode
+  expiresAt: string
+}
+
+export type TeamCallConnection = TeamCallStatus & {
+  url: string
+  token: string
+}
+
+function teamCallPath(teamId: string) {
+  return `/group-finder/subgroups/${encodeURIComponent(teamId)}/call`
+}
+
+export function getTeamCall(teamId: string) {
+  return request<{
+    available: boolean
+    call: TeamCallStatus | null
+  }>(teamCallPath(teamId), { signal: AbortSignal.timeout(12_000) })
+}
+
+export function joinTeamCall(teamId: string, mode?: TeamCallMode) {
+  return request<TeamCallConnection>(teamCallPath(teamId), {
+    method: "POST",
+    body: JSON.stringify(mode ? { mode } : {}),
+    signal: AbortSignal.timeout(40_000),
+  })
+}
+
+export function endTeamCall(teamId: string) {
+  return request<{ success: true }>(teamCallPath(teamId), { method: "DELETE" })
+}
+
+export function subscribeToTeamChanges(teamId: string, onChange: () => void) {
+  const client = (teamRealtime ??= createClient(
+    `https://${projectId}.supabase.co`,
+    publicAnonKey,
+    { accessToken: async () => getSession()?.accessToken ?? null },
+  ))
+  let disposed = false
+  const channel = client.channel(`team-chat:${teamId}`, {
+    config: { private: true },
+  })
+  channel.on("broadcast", { event: "data-changed" }, ({ payload }) => {
+    if (payload?.teamId === teamId) onChange()
+  })
+  void client.realtime
+    .setAuth(getSession()?.accessToken)
+    .then(() => {
+      if (!disposed && getSession()) channel.subscribe()
+    })
+    .catch(() => undefined)
+  return () => {
+    disposed = true
+    void client.removeChannel(channel)
+  }
 }
 
 export async function createGroupFinderSubgroup<T>(

@@ -23,7 +23,7 @@ const samplePost = {
   sections: ["Official"],
 }
 
-function fixture() {
+function fixture(enableDaily = false) {
   const rows = new Map<string, unknown>()
   const kv: AppDependencies["kv"] = {
     get: async (key) => structuredClone(rows.get(key)),
@@ -57,6 +57,9 @@ function fixture() {
   }
   const profiles = [
     student,
+    { id: "teammate", role: "student", name: "Teammate" },
+    { id: "pending", role: "student", name: "Pending student" },
+    { id: "outsider", role: "student", name: "Other student" },
     { id: "faculty", role: "faculty", name: "Faculty" },
     { id: "other-faculty", role: "faculty", name: "Other faculty" },
     { id: "volunteer", role: "volunteer", name: "Volunteer" },
@@ -75,6 +78,26 @@ function fixture() {
     id: string
     attributes: unknown
   }[] = []
+  const teamMessages: {
+    id: string
+    sender_id: string
+    body: string
+    created_at: string
+  }[] = []
+  const dailyRequests: {
+    path: string
+    method: string
+    body: Record<string, any> | undefined
+  }[] = []
+  let call: {
+    room_name: string
+    mode: string
+    capacity: number
+    expires_at: string
+    ready: boolean
+  } | null = null
+  let revokedRoom: string | null = null
+  let confirmedDeleted = false
   const admin = {
     auth: {
       async getUser(token: string) {
@@ -106,11 +129,79 @@ function fixture() {
         }
       },
     },
-    async rpc(name: string) {
-      assert.equal(name, "consume_rate_limit")
-      return { data: true, error: null }
+    async rpc(name: string, args: Record<string, unknown>) {
+      if (name === "consume_rate_limit") return { data: true, error: null }
+      const member =
+        args.p_team_id === postId &&
+        ["student", "teammate"].includes(String(args.p_user_id))
+      if (name === "campusconnect_can_chat") {
+        return { data: member, error: null }
+      }
+      if (name === "campusconnect_get_or_start_call") {
+        if (!member) return { data: null, error: { code: "42501" } }
+        if (!call && args.p_room_name) {
+          call = {
+            room_name: String(args.p_room_name),
+            mode: String(args.p_mode),
+            capacity: 4,
+            expires_at: new Date(Date.now() + 7_200_000).toISOString(),
+            ready: false,
+          }
+        }
+        const is_owner = args.p_user_id === "student"
+        return { data: { room: call, is_owner }, error: null }
+      }
+      assert.ok(
+        name === "campusconnect_list_team_messages" ||
+          name === "campusconnect_send_team_message",
+      )
+      if (!member) {
+        return { data: null, error: { code: "42501" } }
+      }
+      if (name === "campusconnect_list_team_messages") {
+        const rows = [...teamMessages].reverse()
+        const cursor = rows.findIndex((row) => row.id === args.p_before)
+        const missingCursor = args.p_before && cursor === -1
+        const page = missingCursor ? [] : rows.slice(cursor + 1)
+        return { data: page.slice(0, 41), error: null }
+      }
+      const message = {
+        id: crypto.randomUUID(),
+        sender_id: String(args.p_user_id),
+        body: String(args.p_body),
+        created_at: new Date().toISOString(),
+      }
+      teamMessages.push(message)
+      return { data: message, error: null }
     },
     from(table: string) {
+      if (table === "campusconnect_team_calls") {
+        const query = {
+          select: () => query,
+          not: () => query,
+          is: () => query,
+          gt: () => query,
+          eq: () => query,
+          update(values: Record<string, unknown>) {
+            if (call && values.ready === true) call.ready = true
+            if (call && values.closed_at) {
+              revokedRoom = call.room_name
+              call = null
+            }
+            if (values.deleted_at) confirmedDeleted = true
+            return query
+          },
+          limit: async () => ({
+            data:
+              revokedRoom && !confirmedDeleted
+                ? [{ room_name: revokedRoom }]
+                : [],
+            error: null,
+          }),
+          maybeSingle: async () => ({ data: call, error: null }),
+        }
+        return query
+      }
       assert.equal(table, "campusconnect_notifications")
       const query = {
         select: () => query,
@@ -131,7 +222,29 @@ function fixture() {
       throw new Error("Unexpected public Supabase client call")
     },
     env: {
-      get: (name) => (name === "ALLOWED_ORIGINS" ? allowedOrigin : undefined),
+      get(name) {
+        if (name === "ALLOWED_ORIGINS") return allowedOrigin
+        if (name === "DAILY_API_KEY" && enableDaily) return "server-test-key"
+      },
+    },
+    async dailyFetch(input, init) {
+      assert.ok(enableDaily)
+      const url = new URL(String(input))
+      assert.equal(url.origin, "https://api.daily.co")
+      const headers = new Headers(init?.headers)
+      assert.equal(headers.get("Authorization"), "Bearer server-test-key")
+      const path = url.pathname
+      const method = init?.method ?? "GET"
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined
+      dailyRequests.push({ path, method, body })
+      if (path === "/v1/meeting-tokens") {
+        return Response.json({ token: "meeting-token" })
+      }
+      if (method === "DELETE") return Response.json({ deleted: true })
+      return Response.json({
+        privacy: "private",
+        url: `https://test.daily.co/${call?.room_name}`,
+      })
     },
   })
 
@@ -161,7 +274,17 @@ function fixture() {
     await kv.set(`post:${id}`, { ...samplePost, id, authorId, ...fields })
   }
 
-  return { app, kv, request, seedPost, student, signed, removed, updates }
+  return {
+    app,
+    kv,
+    request,
+    seedPost,
+    student,
+    signed,
+    removed,
+    updates,
+    dailyRequests,
+  }
 }
 
 const protectedRoutes = [
@@ -178,6 +301,12 @@ const protectedRoutes = [
   ["POST", "/group-finder/join-requests/:id/cancel", "faculty"],
   ["PUT", "/group-finder/subgroups/:id", "faculty"],
   ["DELETE", "/group-finder/subgroups/:id", "faculty"],
+  ["GET", "/group-finder/subgroups/:id/messages", "faculty"],
+  ["POST", "/group-finder/subgroups/:id/messages", "faculty"],
+  ["GET", "/group-finder/subgroups/:id/call", "faculty"],
+  ["POST", "/group-finder/subgroups/:id/call", "faculty"],
+  ["DELETE", "/group-finder/subgroups/:id/call", "faculty"],
+  ["DELETE", "/group-finder/subgroups/:id/members/:memberId", "faculty"],
   ["GET", "/group-finder/saved", "faculty"],
   ["POST", "/group-finder/subgroups/:id/save", "faculty"],
   ["DELETE", "/group-finder/subgroups/:id/save", "faculty"],
@@ -214,7 +343,10 @@ test("authorization cases account for every registered endpoint", () => {
 for (const [method, pattern, wrongRole, body] of protectedRoutes) {
   test(`${method} ${pattern} rejects unauthorized callers`, async () => {
     const { request } = fixture()
-    const path = pattern.replace(":id", postId).replace(":kind", "photo")
+    const path = pattern
+      .replace(":id", postId)
+      .replace(":kind", "photo")
+      .replace(":memberId", otherId)
     for (const user of [undefined, "unrecognized-token"]) {
       const response = await request(method, path, user, body)
       assert.equal(response.status, 401)
@@ -227,6 +359,149 @@ for (const [method, pattern, wrongRole, body] of protectedRoutes) {
     })
   })
 }
+
+test("team conversations share messages only with accepted teammates", async () => {
+  const { request, kv } = fixture()
+  const path = `/group-finder/subgroups/${postId}/messages`
+  const empty = await request("GET", path, "student")
+  assert.equal(empty.status, 200)
+  assert.deepEqual(await empty.json(), { messages: [], nextBefore: null })
+
+  const sent = await request("POST", path, "student", {
+    body: "  Meet in the library.  ",
+    sender_id: "pending",
+  })
+  assert.equal(sent.status, 201)
+  const { message } = await sent.json()
+  assert.equal(message.body, "Meet in the library.")
+  assert.equal(message.own, true)
+
+  await kv.set("profile:student", {
+    id: "student",
+    role: "student",
+    name: "Student",
+    profileVisibility: "private",
+  })
+  const read = await request("GET", path, "teammate")
+  assert.equal(read.status, 200)
+  assert.deepEqual(await read.json(), {
+    messages: [{ ...message, own: false, senderName: "Private student" }],
+    nextBefore: null,
+  })
+
+  const reply = await request("POST", path, "teammate", { body: "See you!" })
+  assert.equal(reply.status, 201)
+  const blockedRead = await request("GET", path, "pending")
+  assert.equal(blockedRead.status, 403)
+  const blockedWrite = await request("POST", path, "pending", { body: "Hello" })
+  assert.equal(blockedWrite.status, 403)
+  const otherTeam = `/group-finder/subgroups/${otherId}/messages`
+  assert.equal((await request("GET", otherTeam, "student")).status, 403)
+  const history = await request("GET", path, "student")
+  assert.equal(history.status, 200)
+  assert.deepEqual(
+    (await history.json()).messages.map(({ body }: { body: string }) => body),
+    ["Meet in the library.", "See you!"],
+  )
+})
+
+test("team messages store and return angle brackets as plain text", async () => {
+  const { request } = fixture()
+  const path = `/group-finder/subgroups/${postId}/messages`
+  const text = "<b>Team meeting</b>\u0000"
+  const sent = await request("POST", path, "student", { body: text })
+  assert.equal(sent.status, 201)
+  assert.equal((await sent.json()).message.body, "<b>Team meeting</b>")
+  const read = await request("GET", path, "teammate")
+  assert.match(read.headers.get("content-type") ?? "", /application\/json/)
+  assert.equal((await read.json()).messages[0].body, "<b>Team meeting</b>")
+})
+
+test("only accepted teammates can access or provision the team call", async () => {
+  const { request, dailyRequests } = fixture(true)
+  const path = `/group-finder/subgroups/${postId}/call`
+  for (const user of ["outsider", "pending", "faculty", "volunteer"]) {
+    const read = await request("GET", path, user)
+    assert.equal(read.status, 403)
+    const token = await request("POST", path, user, { mode: "video" })
+    assert.equal(token.status, 403)
+  }
+  const foreign = `/group-finder/subgroups/${otherId}/call`
+  const rejected = await request("POST", foreign, "teammate", { mode: "video" })
+  assert.equal(rejected.status, 403)
+  assert.deepEqual(dailyRequests, [])
+})
+
+test("call tokens are room-bound and ownership comes from the team", async () => {
+  const { request, dailyRequests } = fixture(true)
+  const path = `/group-finder/subgroups/${postId}/call`
+  const started = await request("POST", path, "teammate", {
+    mode: "voice",
+    room_name: "attacker-room",
+    user_name: "Impersonator",
+    is_owner: true,
+  })
+  assert.equal(started.status, 200)
+  assert.equal(started.headers.get("cache-control"), "no-store")
+  const connection = await started.json()
+  assert.equal(connection.token, "meeting-token")
+  assert.equal(connection.mode, "voice")
+  assert.ok(!JSON.stringify(connection).includes("server-test-key"))
+  const [room, memberToken] = dailyRequests
+  const roomName = room.body?.name
+  assert.match(roomName, /^[0-9a-f-]{36}$/)
+  assert.notEqual(roomName, postId)
+  assert.equal(room.body?.privacy, "private")
+  assert.equal(room.body?.properties.max_participants, 4)
+  assert.equal(room.body?.properties.enable_recording, null)
+  assert.ok(room.body?.properties.exp - Date.now() / 1000 > 7_195)
+  const properties = memberToken.body?.properties
+  assert.equal(properties.room_name, roomName)
+  assert.equal(properties.user_name, "Teammate")
+  assert.equal(properties.is_owner, false)
+  assert.deepEqual(properties.permissions, { canSend: ["audio"] })
+  assert.ok(properties.exp - Date.now() / 1000 <= 900)
+  assert.ok(properties.exp - Date.now() / 1000 > 895)
+  const joined = await request("POST", path, "student", {})
+  assert.equal(joined.status, 200)
+  assert.equal(dailyRequests.at(-1)?.body?.properties.is_owner, true)
+  const unauthorizedEnd = await request("DELETE", path, "teammate")
+  assert.equal(unauthorizedEnd.status, 403)
+  const ended = await request("DELETE", path, "student")
+  assert.equal(ended.status, 200)
+  const last = dailyRequests.at(-1)
+  assert.equal(last?.method, "DELETE")
+  assert.equal(last?.path, `/v1/rooms/${roomName}`)
+  const expired = await request("POST", path, "teammate", {})
+  assert.equal(expired.status, 409)
+})
+
+test("video calls allow video and appear in the team call status", async () => {
+  const { request, dailyRequests } = fixture(true)
+  const path = `/group-finder/subgroups/${postId}/call`
+  const started = await request("POST", path, "student", { mode: "video" })
+  assert.equal(started.status, 200)
+  const { expiresAt } = await started.json()
+  assert.equal(dailyRequests[0].body?.properties.start_video_off, false)
+  assert.equal(dailyRequests[1].body?.properties.permissions, undefined)
+  const status = await request("GET", path, "teammate")
+  assert.deepEqual(await status.json(), {
+    available: true,
+    call: { mode: "video", expiresAt },
+  })
+})
+
+test("team messages reject blank or oversized input and invalid IDs", async () => {
+  const { request } = fixture()
+  const path = `/group-finder/subgroups/${postId}/messages`
+  for (const body of [" \n ", "a".repeat(1001), false]) {
+    assert.equal((await request("POST", path, "student", { body })).status, 400)
+  }
+  const invalidTeam = "/group-finder/subgroups/not-a-team/messages"
+  assert.equal((await request("GET", invalidTeam, "student")).status, 400)
+  const invalidCursor = `${path}?before=invalid`
+  assert.equal((await request("GET", invalidCursor, "student")).status, 400)
+})
 
 test("GET /posts applies academic targeting and ownership", async () => {
   const { seedPost, request } = fixture()

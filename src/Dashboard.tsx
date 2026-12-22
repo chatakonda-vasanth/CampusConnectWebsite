@@ -1,17 +1,23 @@
 import { useEffect, useRef, useState } from "react"
 import {
+  ApiError,
   cancelGroupJoinRequest,
   deleteGroupFinderSubgroup,
   getMyGroupJoinRequests,
   getSavedGroupFinderSubgroups,
+  getTeamMessages,
   markNotificationsRead,
+  sendTeamMessage,
   setGroupFinderSubgroupSaved,
+  subscribeToTeamChanges,
   updateGroupFinderSubgroup,
   updateGroupJoinRequest,
   type PortalRole,
   type StudentProfileUpdate,
+  type TeamMessage,
   type UserProfile,
 } from "./api"
+import TeamCall from "./TeamCall"
 import {
   AppButton,
   Icon,
@@ -35,7 +41,7 @@ import {
 } from "./App"
 
 const focusableElements =
-  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), iframe, [tabindex]:not([tabindex="-1"])'
 
 function useAccessibleDialog(open: boolean, onClose: () => void) {
   const dialogRef = useRef<HTMLDivElement>(null)
@@ -93,6 +99,299 @@ function useAccessibleDialog(open: boolean, onClose: () => void) {
   }, [open])
 
   return dialogRef
+}
+
+function mergeMessages(current: TeamMessage[], incoming: TeamMessage[]) {
+  const messages = new Map(
+    [...current, ...incoming].map((message) => [message.id, message]),
+  )
+  return [...messages.values()]
+    .sort((a, b) => {
+      const byDate = a.createdAt.localeCompare(b.createdAt)
+      return byDate || a.id.localeCompare(b.id)
+    })
+    .slice(-500)
+}
+
+function TeamConversation({
+  team,
+  leader,
+  onClose,
+}: {
+  team: FinderSubgroup
+  leader: boolean
+  onClose: () => void
+}) {
+  const dialogRef = useAccessibleDialog(true, onClose)
+  const historyRef = useRef<HTMLDivElement>(null)
+  const loaded = useRef(false)
+  const scrollToLatest = useRef(true)
+  const [messages, setMessages] = useState<TeamMessage[]>([])
+  const [before, setBefore] = useState<string | null>(null)
+  const [ready, setReady] = useState(false)
+  const [readError, setReadError] = useState("")
+  const [sendError, setSendError] = useState("")
+  const [draft, setDraft] = useState("")
+  const [sending, setSending] = useState(false)
+  const [loadingOlder, setLoadingOlder] = useState(false)
+  const [retry, setRetry] = useState(0)
+  const [callRevision, setCallRevision] = useState(0)
+  const [inCall, setInCall] = useState(false)
+
+  useEffect(() => {
+    let active = true
+    let refreshing = false
+    const refresh = async () => {
+      if (refreshing) return
+      refreshing = true
+      try {
+        const page = await getTeamMessages(team.id)
+        if (!active) return
+        const history = historyRef.current
+        if (history) {
+          const remaining =
+            history.scrollHeight - history.clientHeight - history.scrollTop
+          scrollToLatest.current = remaining < 72
+        }
+        if (!loaded.current) setBefore(page.nextBefore)
+        loaded.current = true
+        setMessages((current) => mergeMessages(current, page.messages))
+        setReady(true)
+        setReadError("")
+      } catch (error) {
+        if (!active) return
+        if (error instanceof ApiError && error.status === 403) {
+          loaded.current = false
+          setReady(false)
+          setBefore(null)
+          setMessages([])
+        }
+        setReadError(
+          error instanceof ApiError
+            ? error.message
+            : "Couldn't reach the conversation. Try again.",
+        )
+      } finally {
+        refreshing = false
+      }
+    }
+    void refresh()
+    const checkForChanges = () => {
+      void refresh()
+      setCallRevision((value) => value + 1)
+    }
+    const unsubscribe = subscribeToTeamChanges(team.id, checkForChanges)
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") checkForChanges()
+    }, 7_000)
+    return () => {
+      active = false
+      window.clearInterval(timer)
+      unsubscribe()
+    }
+  }, [retry, team.id])
+
+  useEffect(() => {
+    const history = historyRef.current
+    if (history && scrollToLatest.current) {
+      history.scrollTop = history.scrollHeight
+    }
+  }, [messages])
+
+  const loadOlder = async () => {
+    if (!before || loadingOlder) return
+    setLoadingOlder(true)
+    setSendError("")
+    try {
+      const page = await getTeamMessages(team.id, before)
+      scrollToLatest.current = false
+      setMessages((current) => mergeMessages(current, page.messages))
+      setBefore(page.nextBefore)
+    } catch {
+      setSendError("Couldn't load earlier messages. Try again.")
+    } finally {
+      setLoadingOlder(false)
+    }
+  }
+
+  const submitMessage = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (!ready || sending || !draft.trim()) return
+    setSending(true)
+    setSendError("")
+    try {
+      const sent = await sendTeamMessage(team.id, draft.trim())
+      scrollToLatest.current = true
+      setMessages((current) => mergeMessages(current, [sent]))
+      setDraft("")
+    } catch (error) {
+      setSendError(
+        error instanceof ApiError
+          ? error.message
+          : "Couldn't send the message. Try again.",
+      )
+      if (error instanceof ApiError && error.status === 403) {
+        setReady(false)
+        setMessages([])
+        setRetry((value) => value + 1)
+      }
+    } finally {
+      setSending(false)
+    }
+  }
+
+  return (
+    <div className="fixed inset-0 z-[70] grid place-items-center bg-strong/65 p-4">
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="team-conversation-title"
+        tabIndex={-1}
+        className="flex h-[min(700px,90dvh)] w-full max-w-xl flex-col overflow-hidden rounded-3xl border border-line bg-panel text-ink shadow-2xl"
+      >
+        <header className="flex items-start justify-between gap-3 border-b border-line p-5">
+          <div className="min-w-0">
+            <p className="text-sm font-bold text-brand">Team conversation</p>
+            <h2
+              id="team-conversation-title"
+              className="mt-1 break-words text-xl font-extrabold text-navy"
+            >
+              {team.teamName}
+            </h2>
+            <p className="mt-1 text-sm text-muted">
+              Private to you and your teammates.
+            </p>
+          </div>
+          <AppButton
+            label="Close team conversation"
+            onClick={onClose}
+            className="grid size-11 shrink-0 place-items-center rounded-xl bg-surface text-ink focus-visible:ring-2 focus-visible:ring-brand"
+          >
+            <Icon name="close" />
+          </AppButton>
+        </header>
+        {ready && (
+          <TeamCall
+            teamId={team.id}
+            leader={leader}
+            revision={callRevision}
+            onActiveChange={setInCall}
+          />
+        )}
+        {!inCall && readError && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-5 py-2">
+            <p role="status" className="text-sm text-muted">
+              {readError}
+            </p>
+            <AppButton
+              onClick={() => setRetry((value) => value + 1)}
+              className="min-h-11 rounded-xl px-3 text-sm font-bold text-brand focus-visible:ring-2 focus-visible:ring-brand"
+            >
+              Retry
+            </AppButton>
+          </div>
+        )}
+        <div
+          ref={historyRef}
+          role="log"
+          aria-label="Team messages"
+          aria-live="polite"
+          className={
+            inCall && ready
+              ? "hidden"
+              : "min-h-0 flex-1 overflow-y-auto bg-surface px-5 py-4"
+          }
+        >
+          {before && ready && (
+            <AppButton
+              onClick={() => void loadOlder()}
+              disabled={loadingOlder}
+              className="mx-auto mb-3 block min-h-11 rounded-xl bg-panel px-4 text-sm font-bold text-brand focus-visible:ring-2 focus-visible:ring-brand"
+            >
+              {loadingOlder ? "Loading…" : "Load earlier messages"}
+            </AppButton>
+          )}
+          {!ready && !readError && (
+            <p className="py-8 text-center text-sm text-muted">
+              Loading team messages…
+            </p>
+          )}
+          {ready && messages.length === 0 && (
+            <div className="py-10 text-center">
+              <p className="font-extrabold text-navy">Start the conversation</p>
+              <p className="mt-2 text-sm text-muted">
+                Say hello or share the next step with your team.
+              </p>
+            </div>
+          )}
+          <ul className="space-y-3">
+            {messages.map((message) => (
+              <li
+                key={message.id}
+                className={`w-fit max-w-[90%] rounded-2xl px-4 py-3 ${
+                  message.own ? "ml-auto bg-brand-soft" : "bg-panel"
+                }`}
+              >
+                <div className="flex flex-wrap items-baseline gap-x-3">
+                  <span className="break-words text-sm font-bold text-navy">
+                    {message.senderName}
+                  </span>
+                  <time
+                    dateTime={message.createdAt}
+                    className="text-sm text-muted"
+                  >
+                    {new Date(message.createdAt).toLocaleString(undefined, {
+                      month: "short",
+                      day: "numeric",
+                      hour: "numeric",
+                      minute: "2-digit",
+                    })}
+                  </time>
+                </div>
+                <p className="mt-1 break-words whitespace-pre-wrap text-sm text-ink">
+                  {message.body}
+                </p>
+              </li>
+            ))}
+          </ul>
+        </div>
+        <form
+          onSubmit={submitMessage}
+          className={inCall && ready ? "hidden" : "border-t border-line p-4"}
+        >
+          {sendError && (
+            <p role="alert" className="mb-2 text-sm font-semibold text-ink">
+              {sendError}
+            </p>
+          )}
+          <label htmlFor="team-message-draft" className="sr-only">
+            Message your team
+          </label>
+          <div className="flex items-end gap-2">
+            <textarea
+              id="team-message-draft"
+              rows={2}
+              value={draft}
+              maxLength={1000}
+              readOnly={sending}
+              disabled={!ready}
+              onChange={(event) => setDraft(event.target.value)}
+              placeholder="Write a message…"
+              className="min-w-0 flex-1 resize-none rounded-xl border border-line bg-surface px-3 py-2 text-sm focus-visible:ring-2 focus-visible:ring-brand"
+            />
+            <AppButton
+              type="submit"
+              disabled={!ready || sending || !draft.trim()}
+              className="min-h-11 shrink-0 rounded-xl bg-brand px-4 text-sm font-bold text-white hover:bg-brand-dark focus-visible:ring-2 focus-visible:ring-brand disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              {sending ? "Sending…" : "Send"}
+            </AppButton>
+          </div>
+        </form>
+      </div>
+    </div>
+  )
 }
 
 function relativePostTime(timestamp?: string) {
@@ -181,6 +480,7 @@ export default function Dashboard({
   const [finderSubgroups, setFinderSubgroups] = useState<FinderSubgroup[]>([])
   const [finderGroupLoading, setFinderGroupLoading] = useState(false)
   const [finderGroupError, setFinderGroupError] = useState("")
+  const [chatTeam, setChatTeam] = useState<FinderSubgroup | null>(null)
   const [savedFinderSubgroups, setSavedFinderSubgroups] =
     useState<FinderSubgroup[]>([])
   const [requestedSubgroupIds, setRequestedSubgroupIds] = useState<Set<string>>(
@@ -830,6 +1130,7 @@ export default function Dashboard({
       setTeamSize("4")
       setTeamRemarks("")
       setSubgroupModalOpen(false)
+      setChatTeam(subgroup)
       setPublishedPost("Team created successfully")
     } catch (error) {
       setFinderGroupError(
@@ -1932,7 +2233,18 @@ export default function Dashboard({
                               {subgroup.remarks}
                             </p>
                           )}
-                          <div className="mt-5 flex flex-col gap-2 border-t border-line pt-4 sm:flex-row">
+                          <div className="mt-5 flex flex-col gap-2 border-t border-line pt-4 sm:flex-row sm:flex-wrap">
+                            {(subgroup.creatorId === profile.id ||
+                              subgroup.request?.status === "accepted") && (
+                              <AppButton
+                                onClick={() => setChatTeam(subgroup)}
+                                label={`Open team chat for ${subgroup.teamName}`}
+                                className="flex min-h-11 flex-1 items-center justify-center gap-2 rounded-xl bg-brand px-4 py-2 text-sm font-bold text-white hover:bg-brand-dark focus-visible:ring-2 focus-visible:ring-brand"
+                              >
+                                <Icon name="users" className="size-4" />
+                                Team chat
+                              </AppButton>
+                            )}
                             <AppButton
                               onClick={() => void toggleSavedSubgroup(subgroup)}
                               className={`flex flex-1 items-center justify-center gap-2 rounded-xl px-4 py-3 text-xs font-bold ${
@@ -3276,6 +3588,14 @@ export default function Dashboard({
         </div>
       )}
 
+      {role === "student" && chatTeam && (
+        <TeamConversation
+          key={chatTeam.id}
+          team={chatTeam}
+          leader={chatTeam.creatorId === profile.id}
+          onClose={() => setChatTeam(null)}
+        />
+      )}
       {role === "student" && subgroupModalOpen && selectedFinderGroup && (
         <div
           className="motion-overlay fixed inset-0 z-50 bg-panel"

@@ -2,6 +2,7 @@ import type { createClient } from "@supabase/supabase-js"
 import { Hono } from "hono"
 import { cors } from "hono/cors"
 import { logger } from "hono/logger"
+import { createDailyClient, type DailyRoom } from "./daily.ts"
 import {
   SecurityPolicyError,
   canRemoveLegacyPostAttachment,
@@ -33,6 +34,7 @@ export type AppDependencies = {
   >
   publicClient: () => Pick<Client, "auth">
   env: { get(name: string): string | undefined }
+  dailyFetch?: typeof fetch
 }
 
 const route = "/make-server-706caf0e"
@@ -77,6 +79,9 @@ const profileResumeTypes = new Set([
 ])
 const maxPostAttachmentSize = 10 * 1024 * 1024
 const maxPostAttachments = 10
+const messagePageSize = 40
+const messageIdPattern =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const localhostOrigin = "http://localhost:5173"
 type PortalRole = "student" | "faculty" | "volunteer"
 interface InspectedUpload {
@@ -268,7 +273,9 @@ async function inspectUpload(
   return { contentType, size: bytes.byteLength }
 }
 
-export function createApp({ kv, admin, publicClient, env }: AppDependencies) {
+export function createApp({
+  kv, admin, publicClient, env, dailyFetch = fetch,
+}: AppDependencies) {
   const app = new Hono()
   const allowedOrigins = new Set([
     localhostOrigin,
@@ -1100,6 +1107,277 @@ export function createApp({ kv, admin, publicClient, env }: AppDependencies) {
     }
   })
 
+  type MessageRow = {
+    id: string
+    sender_id: string
+    body: string
+    created_at: string
+  }
+
+  function dailyClient() {
+    const key = env.get("DAILY_API_KEY")
+    return key ? createDailyClient(key, dailyFetch) : null
+  }
+
+  async function deleteRevokedRooms(teamId?: string) {
+    const daily = dailyClient()
+    if (!daily) return
+    try {
+      let query = admin()
+        .from("campusconnect_team_calls")
+        .select("room_name")
+        .not("closed_at", "is", null)
+        .is("deleted_at", null)
+        .gt("expires_at", new Date().toISOString())
+      if (teamId) query = query.eq("team_id", teamId)
+      const { data, error } = await query.limit(12)
+      if (error) return
+      await Promise.allSettled((data ?? []).map(async ({ room_name }) => {
+        await daily.remove(room_name)
+        await admin().from("campusconnect_team_calls")
+          .update({ deleted_at: new Date().toISOString() })
+          .eq("room_name", room_name)
+          .not("closed_at", "is", null)
+      }))
+    } catch {
+      // Revoked rooms stay queued for another attempt; no tokens can be issued.
+    }
+  }
+
+  async function getCall(teamId: string, userId: string, mode?: "voice" | "video") {
+    const { data, error } = await admin().rpc("campusconnect_get_or_start_call", {
+      p_team_id: teamId,
+      p_user_id: userId,
+      p_room_name: mode ? crypto.randomUUID() : null,
+      p_mode: mode ?? null,
+    })
+    return {
+      error,
+      room: (data?.room ?? null) as DailyRoom | null,
+      owner: data?.is_owner === true,
+    }
+  }
+
+  async function discardRevokedRoom(room: DailyRoom, daily: ReturnType<typeof createDailyClient>) {
+    try {
+      // A room can finish provisioning after an earlier DELETE returned 404.
+      await daily.remove(room.room_name)
+    } catch {
+      await admin().from("campusconnect_team_calls").update({ deleted_at: null })
+        .eq("room_name", room.room_name).not("closed_at", "is", null)
+    }
+  }
+
+  function messageForViewer(
+    row: MessageRow,
+    viewer: Profile,
+    sender?: Profile | null,
+  ) {
+    const own = row.sender_id === viewer.id
+    return {
+      id: row.id,
+      body: row.body,
+      createdAt: row.created_at,
+      own,
+      senderName: own
+        ? "You"
+        : sender?.profileVisibility === "private"
+          ? "Private student"
+          : sender?.name ?? "Teammate",
+    }
+  }
+
+  app.get(`${route}/group-finder/subgroups/:id/messages`, async (c) => {
+    c.header("Cache-Control", "no-store")
+    const viewer = await requireRole(c, ["student"])
+    if (viewer instanceof Response) return viewer
+    const teamId = c.req.param("id")
+    const before = c.req.query("before") ?? null
+    if (
+      !messageIdPattern.test(teamId) ||
+      (before !== null && !messageIdPattern.test(before))
+    )
+      return errorResponse(c, "Invalid conversation request.", 400)
+    const { data, error } = await admin().rpc("campusconnect_list_team_messages", {
+      p_team_id: teamId,
+      p_user_id: viewer.id,
+      p_before: before,
+    })
+    if (error) {
+      return error.code === "42501"
+        ? errorResponse(c, "Only team members can open this conversation.", 403)
+        : errorResponse(c, "Unable to load team messages.", 500)
+    }
+    const rows = (data ?? []) as MessageRow[]
+    const page = rows.slice(0, messagePageSize)
+    const senderIds = [...new Set(page.map((row) => row.sender_id))]
+    const senders = new Map<string, Profile | null>(
+      await Promise.all(
+        senderIds
+          .filter((id) => id !== viewer.id)
+          .map(async (id) => [id, await kv.get(`profile:${id}`)] as const),
+      ),
+    )
+    return c.json({
+      messages: page
+        .reverse()
+        .map((row) => messageForViewer(row, viewer, senders.get(row.sender_id))),
+      nextBefore: rows.length > messagePageSize ? rows[messagePageSize - 1].id : null,
+    })
+  })
+
+  app.post(`${route}/group-finder/subgroups/:id/messages`, async (c) => {
+    const viewer = await requireRole(c, ["student"])
+    if (viewer instanceof Response) return viewer
+    const teamId = c.req.param("id")
+    if (!messageIdPattern.test(teamId))
+      return errorResponse(c, "Invalid conversation request.", 400)
+    const membership = await admin().rpc("campusconnect_can_chat", {
+      p_team_id: teamId,
+      p_user_id: viewer.id,
+    })
+    if (membership.error) return errorResponse(c, "Unable to send your message.", 500)
+    if (membership.data !== true)
+      return errorResponse(c, "Only team members can send messages.", 403)
+    const input = await c.req.json<Record<string, unknown>>().catch(() => null)
+    const body = typeof input?.body === "string" ? sanitizeText(input.body) : ""
+    if (!body || body.length > 1000)
+      return errorResponse(c, "Enter a message between 1 and 1,000 characters.", 400)
+    try {
+      if (!(await enforceRateLimit(`team-message:${viewer.id}`, 30, 60_000)))
+        return errorResponse(c, "Too many messages. Try again in a minute.", 429)
+      const { data, error } = await admin().rpc("campusconnect_send_team_message", {
+        p_team_id: teamId,
+        p_user_id: viewer.id,
+        p_body: body,
+      })
+      if (error?.code === "42501")
+        return errorResponse(c, "Only team members can send messages.", 403)
+      if (error || !data) throw new Error("Team message write failed")
+      return c.json({ message: messageForViewer(data as MessageRow, viewer) }, 201)
+    } catch {
+      return errorResponse(c, "Unable to send your message.", 500)
+    }
+  })
+
+  app.get(`${route}/group-finder/subgroups/:id/call`, async (c) => {
+    c.header("Cache-Control", "no-store")
+    const viewer = await requireRole(c, ["student"])
+    if (viewer instanceof Response) return viewer
+    const teamId = c.req.param("id")
+    if (!messageIdPattern.test(teamId))
+      return errorResponse(c, "Invalid team.", 400)
+    const { error, room } = await getCall(teamId, viewer.id)
+    if (error?.code === "42501")
+      return errorResponse(c, "Only team members can join a call.", 403)
+    if (error) return errorResponse(c, "Unable to load the team call.", 500)
+    await deleteRevokedRooms(teamId)
+    return c.json({
+      available: Boolean(dailyClient()),
+      call: room?.ready ? { mode: room.mode, expiresAt: room.expires_at } : null,
+    })
+  })
+
+  app.post(`${route}/group-finder/subgroups/:id/call`, async (c) => {
+    c.header("Cache-Control", "no-store")
+    const viewer = await requireRole(c, ["student"])
+    if (viewer instanceof Response) return viewer
+    const teamId = c.req.param("id")
+    if (!messageIdPattern.test(teamId))
+      return errorResponse(c, "Invalid team.", 400)
+    const input = await c.req.json<Record<string, unknown>>().catch(() => null)
+    const mode = input?.mode
+    const daily = dailyClient()
+    let provisioned: DailyRoom | null = null
+    try {
+      let access = await getCall(teamId, viewer.id)
+      if (access.error?.code === "42501")
+        return errorResponse(c, "Only team members can join a call.", 403)
+      if (access.error) throw new Error("Call check failed")
+      if (mode !== undefined && mode !== "voice" && mode !== "video")
+        return errorResponse(c, "Choose a voice or video call.", 400)
+      if (!daily) return errorResponse(c, "Team calling is not configured yet.", 503)
+      if (!input) return errorResponse(c, "Invalid call request.", 400)
+      if (!(await enforceRateLimit(`team-call:${viewer.id}`, 12, 60_000)))
+        return errorResponse(c, "Too many call requests. Try again in a minute.", 429)
+      await deleteRevokedRooms()
+      if (!access.room && mode) access = await getCall(teamId, viewer.id, mode)
+      if (access.error?.code === "42501")
+        return errorResponse(c, "Only team members can join a call.", 403)
+      if (access.error) throw new Error("Call reservation failed")
+      const room = access.room
+      if (!room) return errorResponse(c, "This call is no longer active.", 409)
+      provisioned = room
+      const url = await daily.ensureRoom(room)
+      const confirmed = await getCall(teamId, viewer.id)
+      if (confirmed.error && confirmed.error.code !== "42501")
+        throw new Error("Call confirmation failed")
+      if (confirmed.room?.room_name !== room.room_name) {
+        await discardRevokedRoom(room, daily)
+        return errorResponse(c, "Your access to this call ended.", 403)
+      }
+      const token = await daily.token(room, viewer, confirmed.owner)
+      const final = await getCall(teamId, viewer.id)
+      if (final.error && final.error.code !== "42501")
+        throw new Error("Call confirmation failed")
+      if (final.room?.room_name !== room.room_name || final.owner !== confirmed.owner) {
+        if (final.room?.room_name !== room.room_name)
+          await discardRevokedRoom(room, daily)
+        return errorResponse(c, "Your access to this call ended.", 403)
+      }
+      if (!final.room.ready) {
+        const { data, error } = await admin().from("campusconnect_team_calls")
+          .update({ ready: true }).eq("room_name", room.room_name)
+          .is("closed_at", null).select("room_name").maybeSingle()
+        if (error) throw new Error("Call activation failed")
+        if (!data) {
+          await discardRevokedRoom(room, daily)
+          return errorResponse(c, "This call has ended.", 409)
+        }
+      }
+      return c.json({ url, token, mode: room.mode, expiresAt: room.expires_at })
+    } catch {
+      if (provisioned) await deleteRevokedRooms(teamId)
+      return errorResponse(c, "Unable to connect to the team call. Try again.", 502)
+    }
+  })
+
+  app.delete(`${route}/group-finder/subgroups/:id/call`, async (c) => {
+    const viewer = await requireRole(c, ["student"])
+    if (viewer instanceof Response) return viewer
+    const teamId = c.req.param("id")
+    if (!messageIdPattern.test(teamId)) return errorResponse(c, "Invalid team.", 400)
+    const { error, room, owner } = await getCall(teamId, viewer.id)
+    if (error && error.code !== "42501")
+      return errorResponse(c, "Unable to end the team call.", 500)
+    if (!owner) return errorResponse(c, "Only the team leader can end the call.", 403)
+    if (room) {
+      const { error: closeError } = await admin().from("campusconnect_team_calls")
+        .update({ closed_at: new Date().toISOString() })
+        .eq("room_name", room.room_name).is("closed_at", null)
+      if (closeError) return errorResponse(c, "Unable to end the team call.", 500)
+    }
+    await deleteRevokedRooms(teamId)
+    return c.json({ success: true })
+  })
+
+  app.delete(`${route}/group-finder/subgroups/:id/members/:memberId`, async (c) => {
+    const viewer = await requireRole(c, ["student"])
+    if (viewer instanceof Response) return viewer
+    const teamId = c.req.param("id")
+    const memberId = c.req.param("memberId")
+    if (!messageIdPattern.test(teamId) || !messageIdPattern.test(memberId))
+      return errorResponse(c, "Invalid team or member.", 400)
+    const { error } = await admin().rpc("campusconnect_remove_team_member", {
+      p_team_id: teamId, p_leader_id: viewer.id, p_member_id: memberId,
+    })
+    if (error?.code === "42501")
+      return errorResponse(c, "Only the team leader can remove a teammate.", 403)
+    if (error) return errorResponse(c, "Unable to remove this teammate.", 500)
+    await deleteRevokedRooms(teamId)
+    return c.json({ success: true })
+  })
+
   app.get(`${route}/group-finder/join-requests`, async (c) => {
     const authorization = await requireRole(c, ["student"])
     if (authorization instanceof Response) return authorization
@@ -1255,6 +1533,7 @@ export function createApp({ kv, admin, publicClient, env }: AppDependencies) {
           : "Unable to update this request.",
         400,
       )
+    if (decision === "declined") await deleteRevokedRooms(request.team_id)
     const requester = (await kv.get(
       `profile:${request.requester_id}`,
     )) as Profile | null
@@ -1341,6 +1620,7 @@ export function createApp({ kv, admin, publicClient, env }: AppDependencies) {
         error.message.includes("CAPACITY") ? 400 : 403,
       )
     }
+    await deleteRevokedRooms(c.req.param("id"))
     return c.json({ success: true })
   })
 
@@ -1354,9 +1634,10 @@ export function createApp({ kv, admin, publicClient, env }: AppDependencies) {
       .eq("team_leader_id", authorization.id)
       .select("id")
       .maybeSingle()
-    return error || !data
-      ? errorResponse(c, "Only the team leader can delete this team.", 403)
-      : c.json({ success: true })
+    if (error || !data)
+      return errorResponse(c, "Only the team leader can delete this team.", 403)
+    await deleteRevokedRooms(data.id)
+    return c.json({ success: true })
   })
 
   app.get(`${route}/group-finder/saved`, async (c) => {
