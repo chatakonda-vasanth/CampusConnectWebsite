@@ -23,8 +23,14 @@ const samplePost = {
   sections: ["Official"],
 }
 
+type SavedPostRow = {
+  user_id: string
+  post_key: string
+}
+
 function fixture(enableDaily = false) {
   const rows = new Map<string, unknown>()
+  const savedPostRows: SavedPostRow[] = []
   const kv: AppDependencies["kv"] = {
     get: async (key) => structuredClone(rows.get(key)),
     set: async (key, value) => {
@@ -32,6 +38,11 @@ function fixture(enableDaily = false) {
     },
     del: async (key) => {
       rows.delete(key)
+      for (let index = savedPostRows.length - 1; index >= 0; index--) {
+        if (savedPostRows[index].post_key === key) {
+          savedPostRows.splice(index, 1)
+        }
+      }
     },
     mget: async (keys) =>
       keys.filter((key) => rows.has(key)).map((key) => rows.get(key)),
@@ -175,6 +186,46 @@ function fixture(enableDaily = false) {
       return { data: message, error: null }
     },
     from(table: string) {
+      if (table === "campusconnect_saved_posts") {
+        const filters: [keyof SavedPostRow, string][] = []
+        const matches = (row: SavedPostRow) =>
+          filters.every(([key, value]) => row[key] === value)
+        let removing = false
+        const query = {
+          select: () => query,
+          eq(key: keyof SavedPostRow, value: string) {
+            filters.push([key, value])
+            return query
+          },
+          order: () => query,
+          async range(from: number, to: number) {
+            return {
+              data: savedPostRows.filter(matches).slice(from, to + 1),
+              error: null,
+            }
+          },
+          async upsert(row: SavedPostRow) {
+            if (!rows.has(row.post_key)) return { error: { code: "23503" } }
+            const sameSave = (item: SavedPostRow) =>
+              item.user_id === row.user_id && item.post_key === row.post_key
+            const exists = savedPostRows.some(sameSave)
+            if (!exists) savedPostRows.unshift(row)
+            return { error: null }
+          },
+          delete() {
+            removing = true
+            return query
+          },
+          then(resolve: (result: { error: null }) => unknown) {
+            assert.ok(removing)
+            for (let index = savedPostRows.length - 1; index >= 0; index--) {
+              if (matches(savedPostRows[index])) savedPostRows.splice(index, 1)
+            }
+            return resolve({ error: null })
+          },
+        }
+        return query
+      }
       if (table === "campusconnect_team_calls") {
         const query = {
           select: () => query,
@@ -314,6 +365,9 @@ const protectedRoutes = [
   ["GET", "/notifications", "observer"],
   ["POST", "/notifications/read", "observer"],
   ["GET", "/posts", "observer"],
+  ["GET", "/posts/saved", "observer"],
+  ["POST", "/posts/:id/save", "observer"],
+  ["DELETE", "/posts/:id/save", "observer"],
   ["PUT", "/posts/:id", "student"],
   ["DELETE", "/posts/:id", "student"],
   ["POST", "/uploads", "student"],
@@ -359,6 +413,60 @@ for (const [method, pattern, wrongRole, body] of protectedRoutes) {
     })
   })
 }
+
+test("saved posts use the same visibility rules as the feed", async () => {
+  const { request, seedPost } = fixture()
+  await seedPost(postId, "faculty", { targetBranches: ["ECE"] })
+  const path = `/posts/${postId}/save`
+  const feed = await request("GET", "/posts", "student")
+  assert.deepEqual(await feed.json(), { posts: [] })
+  const denied = await request("POST", path, "student")
+  assert.equal(denied.status, 403)
+  assert.equal((await request("POST", path, "other-faculty")).status, 403)
+
+  await seedPost(postId, "faculty", { targetBranches: ["CSE"] })
+  assert.equal((await request("POST", path, "student")).status, 200)
+  const saved = await request("GET", "/posts/saved", "student")
+  assert.equal((await saved.json()).posts[0].id, postId)
+
+  await seedPost(postId, "faculty", { targetBranches: ["ECE"] })
+  const hidden = await request("GET", "/posts/saved", "student")
+  assert.deepEqual(await hidden.json(), { posts: [] })
+})
+
+test("a user can only list or remove their own post saves", async () => {
+  const { request, seedPost } = fixture()
+  await seedPost(postId, "faculty")
+  const path = `/posts/${postId}/save`
+  assert.equal((await request("POST", path, "student")).status, 200)
+  assert.equal((await request("POST", path, "student")).status, 200)
+  const other = await request("GET", "/posts/saved?userId=student", "teammate")
+  assert.deepEqual(await other.json(), { posts: [] })
+  const body = { userId: "student" }
+  const attempt = await request("DELETE", path, "teammate", body)
+  assert.equal(attempt.status, 200)
+  const owner = await request("GET", "/posts/saved", "student")
+  const { posts } = await owner.json()
+  const ids = posts.map((post: { id: string }) => post.id)
+  assert.deepEqual(ids, [postId])
+  assert.equal((await request("DELETE", path, "student")).status, 200)
+  const removed = await request("GET", "/posts/saved", "student")
+  assert.deepEqual(await removed.json(), { posts: [] })
+})
+
+test("deleting a post removes its saves", async () => {
+  const { request, seedPost } = fixture()
+  await seedPost(postId, "faculty")
+  const saved = await request("POST", `/posts/${postId}/save`, "student")
+  assert.equal(saved.status, 200)
+  const removed = await request("DELETE", `/posts/${postId}`, "faculty")
+  assert.equal(removed.status, 200)
+  const deleted = await request("GET", "/posts/saved", "student")
+  assert.deepEqual(await deleted.json(), { posts: [] })
+  await seedPost(postId, "faculty")
+  const recreated = await request("GET", "/posts/saved", "student")
+  assert.deepEqual(await recreated.json(), { posts: [] })
+})
 
 test("team conversations share messages only with accepted teammates", async () => {
   const { request, kv } = fixture()
@@ -640,20 +748,57 @@ test("legacy posts are author-only and only safe old files are cleaned up", asyn
 
 test("volunteers can publish to Clubs but not other sections", async () => {
   const { request, kv } = fixture()
-  for (const section of ["Official", "Sports", "Beyond Campus"]) {
+  for (const sections of [
+    ["Official"],
+    ["Sports"],
+    ["Beyond Campus"],
+    ["Clubs", "Beyond Campus"],
+  ]) {
     const response = await request("PUT", `/posts/${postId}`, "volunteer", {
       ...samplePost,
-      sections: [section],
+      sections,
     })
-    assert.equal(response.status, 400, section)
+    assert.equal(response.status, 400, sections.join(", "))
     assert.deepEqual(await response.json(), { error: "Post data is invalid." })
     assert.equal(await kv.get(`post:${postId}`), undefined)
   }
   const clubPost = await request("PUT", `/posts/${postId}`, "volunteer", {
     ...samplePost,
     sections: ["Clubs"],
+    club: "English Club",
   })
   assert.equal(clubPost.status, 200)
+})
+
+test("faculty can publish in Official and Beyond Campus only", async () => {
+  const { request, kv } = fixture()
+  const path = `/posts/${postId}`
+  for (const fields of [
+    { sections: ["Clubs"] },
+    { sections: ["Official", "Clubs"] },
+    { sections: ["Sports"] },
+    { sections: ["Official", "Sports"] },
+    { club: "English Club" },
+  ]) {
+    const response = await request("PUT", path, "faculty", {
+      ...samplePost,
+      ...fields,
+    })
+    assert.equal(response.status, 400)
+    assert.equal(await kv.get(`post:${postId}`), undefined)
+  }
+  const sections = ["Official", "Beyond Campus"]
+  const allowed = await request("PUT", path, "faculty", {
+    ...samplePost,
+    sections,
+  })
+  assert.equal(allowed.status, 200)
+  const rejectedEdit = await request("PUT", path, "faculty", {
+    ...samplePost,
+    sections: ["Official", "Sports"],
+  })
+  assert.equal(rejectedEdit.status, 400)
+  assert.deepEqual((await kv.get(`post:${postId}`)).sections, sections)
 })
 
 test("student profile edits preserve protected fields", async () => {

@@ -16,7 +16,8 @@
     "@daily-co/daily-js": "^0.96.0",
     "@supabase/supabase-js": "^2.117.3",
     "react": "^19.0.0",
-    "react-dom": "^19.0.0"
+    "react-dom": "^19.0.0",
+    "tesseract.js": "^7.0.0"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.3",

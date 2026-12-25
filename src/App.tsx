@@ -322,25 +322,9 @@ export function inferClubFromContent(text: string) {
   )
 }
 
-export function inferPostSections(
-  text: string,
-  role: PortalRole,
-  detectedClub: string,
-) {
+export function inferPostSections(text: string) {
   const normalizedText = text.toLowerCase()
   const sectionKeywords: Record<string, string[]> = {
-    Sports: [
-      "sport",
-      "tournament",
-      "match",
-      "cricket",
-      "football",
-      "basketball",
-      "volleyball",
-      "athletic",
-      "trial",
-      "team selection",
-    ],
     "Beyond Campus": [
       "internship",
       "scholarship",
@@ -352,15 +336,6 @@ export function inferPostSections(
       "off-campus",
       "industry",
       "external opportunity",
-    ],
-    Clubs: [
-      "club",
-      "society",
-      "chapter",
-      "student community",
-      "member meetup",
-      "open mic",
-      "coding challenge",
     ],
     Official: [
       "official",
@@ -382,11 +357,7 @@ export function inferPostSections(
     )
     .map(([section]) => section)
 
-  if (detectedClub && !inferredSections.includes("Clubs"))
-    inferredSections.push("Clubs")
-  return inferredSections.length > 0
-    ? inferredSections
-    : [role === "volunteer" ? "Clubs" : "Official"]
+  return inferredSections.length > 0 ? inferredSections : ["Official"]
 }
 
 export function MultiSelect({
@@ -1493,37 +1464,32 @@ export default function App() {
       setPostLoadError("")
       return
     }
+    let cancelled = false
+    let revision = 0
     const refreshDashboardData = () => {
+      const current = ++revision
       getPosts<SharedPost>()
         .then((posts) => {
+          if (cancelled || current !== revision) return
           setSharedPosts(posts)
           setPostLoadError("")
         })
-        .catch((error) =>
+        .catch((error) => {
+          if (cancelled || current !== revision) return
           setPostLoadError(
             error instanceof Error
               ? error.message
               : "Unable to load campus posts. Please try again.",
-          ),
-        )
+          )
+        })
     }
     refreshDashboardData()
     const unsubscribe = subscribeToBackendChanges((scope) => {
-      if (scope === "posts") {
-        getPosts<SharedPost>()
-          .then((posts) => {
-            setSharedPosts(posts)
-            setPostLoadError("")
-          })
-          .catch(() =>
-            setPostLoadError(
-              "Campus posts could not be refreshed. Your current posts may be out of date.",
-            ),
-          )
-      }
+      if (scope === "posts") refreshDashboardData()
     })
     const refreshTimer = window.setInterval(refreshDashboardData, 60_000)
     return () => {
+      cancelled = true
       unsubscribe()
       window.clearInterval(refreshTimer)
     }
@@ -1583,12 +1549,14 @@ export default function App() {
           }
         >
           <Dashboard
+            key={profile.id}
             role={profile.role}
             profile={profile}
             postLoadError={postLoadError}
             onRetryPosts={() => setPostReloadToken((token) => token + 1)}
             onLogout={() => {
               logout()
+              setSharedPosts([])
               setProfile(null)
             }}
             theme={theme}
@@ -1613,17 +1581,7 @@ export default function App() {
                       ? uploads.map((upload) => upload.path)
                       : post.attachmentPaths,
                 })
-                setSharedPosts((currentPosts) => {
-                  const exists = currentPosts.some(
-                    (currentPost) => currentPost.id === persistedPost.id,
-                  )
-                  if (!exists) return [persistedPost, ...currentPosts]
-                  return currentPosts.map((currentPost) =>
-                    currentPost.id === persistedPost.id
-                      ? persistedPost
-                      : currentPost,
-                  )
-                })
+                setPostReloadToken((token) => token + 1)
                 return persistedPost
               } catch (error) {
                 await deleteUploadedAttachments(
@@ -1634,6 +1592,7 @@ export default function App() {
             }}
             onDeletePost={async (post) => {
               await deletePost(post.id)
+              setPostReloadToken((token) => token + 1)
               setSharedPosts((currentPosts) =>
                 currentPosts.filter(
                   (currentPost) => currentPost.id !== post.id,

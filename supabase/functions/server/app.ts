@@ -478,6 +478,38 @@ export function createApp({
       : { ...safePost, heroImage }
   }
 
+  async function readablePost(post: any, viewer: Profile) {
+    try {
+      return await withSignedHero(post, viewer)
+    } catch (error) {
+      if (
+        !(error instanceof InvalidPostStoragePathError) &&
+        !(error instanceof ValidationError)
+      ) throw error
+      if ((await getLegacyPostAttachmentPaths(post, viewer)) === null) return null
+      const {
+        attachmentPaths: _attachmentPaths,
+        heroPath: _heroPath,
+        heroImage: _heroImage,
+        links: _links,
+        ...safePost
+      } = post
+      return {
+        ...safePost,
+        legacy: true,
+        attachmentCount: 0,
+        heroImage: "",
+        links: [],
+      }
+    }
+  }
+
+  async function projectVisiblePosts(posts: any[], viewer: Profile) {
+    return (await Promise.all(
+      filterPostsForViewer(posts, viewer).map((post) => readablePost(post, viewer)),
+    )).filter((post) => post !== null)
+  }
+
   async function withSignedProfile(profile: Profile) {
     const signedProfile = { ...profile, photoUrl: "", resumeUrl: "" }
     const storage = admin().storage.from(attachmentBucket)
@@ -1784,43 +1816,11 @@ export function createApp({
     if (authorization instanceof Response) return authorization
     try {
       const posts = await kv.getByPrefix("post:")
-      const visiblePosts = filterPostsForViewer(posts, authorization)
+      const visiblePosts = await projectVisiblePosts(posts, authorization)
       visiblePosts.sort((a, b) =>
         String(b.updatedAt).localeCompare(String(a.updatedAt)),
       )
-      const signedPosts = await Promise.all(
-        visiblePosts.map(async (post) => {
-          try {
-            return await withSignedHero(post, authorization)
-          } catch (error) {
-            if (
-              error instanceof InvalidPostStoragePathError ||
-              error instanceof ValidationError
-            ) {
-              if (
-                (await getLegacyPostAttachmentPaths(post, authorization)) === null
-              )
-                return null
-              const {
-                attachmentPaths: _attachmentPaths,
-                heroPath: _heroPath,
-                heroImage: _heroImage,
-                links: _links,
-                ...safePost
-              } = post
-              return {
-                ...safePost,
-                legacy: true,
-                attachmentCount: 0,
-                heroImage: "",
-                links: [],
-              }
-            }
-            throw error
-          }
-        }),
-      )
-      return c.json({ posts: signedPosts.filter((post) => post !== null) })
+      return c.json({ posts: visiblePosts })
     } catch (error) {
       if (
         error instanceof InvalidPostStoragePathError ||
@@ -1831,6 +1831,80 @@ export function createApp({
       console.log("Post read error")
       return errorResponse(c, "Unable to load posts.", 500)
     }
+  })
+
+  app.get(`${route}/posts/saved`, async (c) => {
+    const viewer = await requireRole(c, ["student", "faculty", "volunteer"])
+    if (viewer instanceof Response) return viewer
+    c.header("Cache-Control", "no-store")
+    try {
+      const keys: string[] = []
+      const pageSize = 200
+      for (let offset = 0; ; offset += pageSize) {
+        const { data, error } = await admin()
+          .from("campusconnect_saved_posts")
+          .select("post_key")
+          .eq("user_id", viewer.id)
+          .order("saved_at", { ascending: false })
+          .order("post_key")
+          .range(offset, offset + pageSize - 1)
+        if (error) throw error
+        if (!data?.length) break
+        keys.push(...data.map((row) => row.post_key))
+        if (data.length < pageSize) break
+      }
+      const savedPosts = new Map()
+      for (let offset = 0; offset < keys.length; offset += pageSize) {
+        const posts = (await kv.mget(keys.slice(offset, offset + pageSize))).filter(Boolean)
+        for (const post of await projectVisiblePosts(posts, viewer))
+          savedPosts.set(`post:${post.id}`, post)
+      }
+      return c.json({ posts: keys.flatMap((key) => savedPosts.has(key) ? [savedPosts.get(key)] : []) })
+    } catch {
+      return errorResponse(c, "Unable to load saved posts.", 500)
+    }
+  })
+
+  app.post(`${route}/posts/:id/save`, async (c) => {
+    const viewer = await requireRole(c, ["student", "faculty", "volunteer"])
+    if (viewer instanceof Response) return viewer
+    const id = c.req.param("id")
+    if (!/^[a-z0-9_-]{1,128}$/i.test(id))
+      return errorResponse(c, "Invalid post.", 400)
+    try {
+      const postKey = `post:${id}`
+      const post = await kv.get(postKey)
+      if (!post || !(await projectVisiblePosts([post], viewer)).length)
+        return errorResponse(c, "You cannot save this post.", 403)
+      const { error } = await admin()
+        .from("campusconnect_saved_posts")
+        .upsert({ user_id: viewer.id, post_key: postKey }, {
+          onConflict: "user_id,post_key",
+          ignoreDuplicates: true,
+        })
+      if (error?.code === "23503")
+        return errorResponse(c, "You cannot save this post.", 403)
+      if (error) throw error
+      return c.json({ success: true })
+    } catch {
+      return errorResponse(c, "Unable to save this post.", 500)
+    }
+  })
+
+  app.delete(`${route}/posts/:id/save`, async (c) => {
+    const viewer = await requireRole(c, ["student", "faculty", "volunteer"])
+    if (viewer instanceof Response) return viewer
+    const id = c.req.param("id")
+    if (!/^[a-z0-9_-]{1,128}$/i.test(id))
+      return errorResponse(c, "Invalid post.", 400)
+    const { error } = await admin()
+      .from("campusconnect_saved_posts")
+      .delete()
+      .eq("user_id", viewer.id)
+      .eq("post_key", `post:${id}`)
+    return error
+      ? errorResponse(c, "Unable to remove this saved post.", 500)
+      : c.json({ success: true })
   })
 
   app.put(`${route}/posts/:id`, async (c) => {
@@ -1908,7 +1982,12 @@ export function createApp({
       const eventDate = parseIsoDate(body.eventDate)
       const clubText = body.club == null ? "" : sanitizeText(body.club)
       const club = clubText || null
-      if (club !== null && !allowedClubs.has(club)) throw new ValidationError()
+      if (
+        club !== null &&
+        (profile.role !== "volunteer" || !allowedClubs.has(club))
+      ) {
+        throw new ValidationError()
+      }
 
       const attachmentPaths =
         body.attachmentPaths === undefined

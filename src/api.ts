@@ -602,12 +602,10 @@ export function logout() {
   for (const storage of [sessionStorage, localStorage]) {
     for (let index = storage.length - 1; index >= 0; index -= 1) {
       const key = storage.key(index)
-      if (
-        key?.startsWith("campusconnect-") &&
-        (storage !== localStorage || key !== "campusconnect-theme")
-      ) {
-        storage.removeItem(key)
-      }
+      if (!key?.startsWith("campusconnect-")) continue
+      const keepPreference =
+        key === "campusconnect-theme" || key.startsWith("campusconnect-read-")
+      if (storage !== localStorage || !keepPreference) storage.removeItem(key)
     }
   }
 }
@@ -615,6 +613,17 @@ export function logout() {
 export async function getPosts<T>() {
   const result = await request<{ posts: T[] }>("/posts")
   return result.posts
+}
+
+export async function getSavedPosts<T>() {
+  const result = await request<{ posts: T[] }>("/posts/saved")
+  return result.posts
+}
+
+export async function setPostSaved(id: string, saved: boolean) {
+  await request<{ success: true }>(`/posts/${encodeURIComponent(id)}/save`, {
+    method: saved ? "POST" : "DELETE",
+  })
 }
 
 export async function savePost<T extends { id: string }>(post: T) {

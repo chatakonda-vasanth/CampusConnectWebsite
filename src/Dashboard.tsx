@@ -1,14 +1,16 @@
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useId, useRef, useState, type ReactNode } from "react"
 import {
   ApiError,
   cancelGroupJoinRequest,
   deleteGroupFinderSubgroup,
   getMyGroupJoinRequests,
   getSavedGroupFinderSubgroups,
+  getSavedPosts,
   getTeamMessages,
   markNotificationsRead,
   sendTeamMessage,
   setGroupFinderSubgroupSaved,
+  setPostSaved,
   subscribeToTeamChanges,
   updateGroupFinderSubgroup,
   updateGroupJoinRequest,
@@ -18,10 +20,10 @@ import {
   type UserProfile,
 } from "./api"
 import TeamCall from "./TeamCall"
+import { findEventDate } from "./eventDate"
 import {
   AppButton,
   Icon,
-  LinkifiedText,
   MultiSelect,
   ProfileListEditor,
   ProfileTagList,
@@ -99,6 +101,497 @@ function useAccessibleDialog(open: boolean, onClose: () => void) {
   }, [open])
 
   return dialogRef
+}
+
+type MessageLink = {
+  start: number
+  end: number
+  href: string
+}
+
+function scanMessageLinks(text: string) {
+  const links: MessageLink[] = []
+  // Mask URL characters before scanning for emphasis, preserving text offsets.
+  const masked = text.replace(
+    /(?<![\w:/@])(?:https?:\/\/|www\.)[^\s<>"`]+/gi,
+    (match: string, start: number) => {
+      let label = match.replace(/[.,!?;:]+$/, "")
+      const extraParen = label.split(")").length > label.split("(").length
+      if (label.endsWith(")") && extraParen) {
+        label = label.slice(0, -1)
+      }
+      const marker = label.at(-1) ?? ""
+      const lineStart = Math.max(
+        text.lastIndexOf("\n", start - 1),
+        text.lastIndexOf("\r", start - 1),
+      )
+      const prefix = text.slice(lineStart + 1, start)
+      const opener = prefix.lastIndexOf(marker)
+      if (
+        /^[*_~]$/.test(marker) &&
+        opener !== -1 &&
+        !/\s/.test(prefix[opener + 1] ?? "")
+      ) {
+        label = label.slice(0, -1)
+      }
+      const url = /^www\./i.test(label) ? `https://${label}` : label
+      const href = safeExternalUrl(url)
+      if (href) links.push({ start, end: start + label.length, href })
+      return "\ufffc".repeat(label.length) + match.slice(label.length)
+    },
+  )
+  return { links, masked }
+}
+
+function renderMessageText(text: string, parsed = scanMessageLinks(text)) {
+  const { links, masked } = parsed
+  const nodes: ReactNode[] = []
+  let linkIndex = 0
+  const append = (start: number, end: number, Tag?: "strong" | "em" | "s") => {
+    const appendText = (from: number, to: number) => {
+      if (from >= to) return
+      const value = text.slice(from, to)
+      nodes.push(Tag ? <Tag key={from}>{value}</Tag> : value)
+    }
+    while (linkIndex < links.length && links[linkIndex].start < end) {
+      const link = links[linkIndex++]
+      appendText(start, link.start)
+      nodes.push(
+        <a
+          key={link.start}
+          href={link.href}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="font-medium text-brand underline underline-offset-2 focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand"
+        >
+          {text.slice(link.start, link.end)}
+        </a>,
+      )
+      start = link.end
+    }
+    appendText(start, end)
+  }
+  const format =
+    /\*([^*\s](?:[^*\r\n]*[^*\s])?)\*|_([^_\s](?:[^_\r\n]*[^_\s])?)_|~([^~\s](?:[^~\r\n]*[^~\s])?)~/g
+  let offset = 0
+  for (const match of masked.matchAll(format)) {
+    const start = match.index
+    const end = start + match[0].length
+    append(offset, start)
+    append(start + 1, end - 1, match[1] ? "strong" : match[2] ? "em" : "s")
+    offset = end
+  }
+  append(offset, text.length)
+  return nodes
+}
+
+type MessagePost = Pick<SharedPost, "title" | "description" | "club" | "authorRole" | "eventDate" | "heroImage">
+
+function postOrganizer(post: MessagePost) {
+  const fallback = post.authorRole === "faculty" ? "Faculty" : "Club volunteer"
+  return post.club?.trim() || fallback
+}
+
+function displayPostDate(value: string, fallback: string) {
+  const input = /^\d{4}-\d{2}-\d{2}$/.test(value) ? `${value}T00:00:00` : value
+  const date = new Date(input)
+  if (!Number.isFinite(date.getTime())) return fallback
+  return date.toLocaleDateString("en-US", {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+  })
+}
+
+function eventDateLabel(date: string) {
+  return displayPostDate(date, "Date to be announced")
+}
+
+const messageAction =
+  "inline-flex min-h-11 items-center gap-2 rounded-lg px-2 text-sm font-bold text-brand hover:bg-brand-soft focus-visible:outline-2 focus-visible:outline-brand"
+
+function postCount(count: number) {
+  return `${count} ${count === 1 ? "post" : "posts"}`
+}
+
+function isAnnouncement(post: SharedPost) {
+  return post.authorRole === "faculty" || post.authorRole === "volunteer"
+}
+
+function UnreadPostBadge({ count }: { count?: number }) {
+  if (count === 0) return null
+  return (
+    <span className="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center rounded-full bg-rose-100 px-2 text-xs font-bold text-rose-900">
+      {count ?? "Unread"}
+      {count !== undefined && <span className="sr-only"> unread posts</span>}
+    </span>
+  )
+}
+
+function readPostIds(key: string) {
+  try {
+    const value: unknown = JSON.parse(localStorage.getItem(key) ?? "[]")
+    return new Set<string>(
+      Array.isArray(value) ? value.filter((id) => typeof id === "string") : [],
+    )
+  } catch {
+    return new Set<string>()
+  }
+}
+
+type BookmarkProps = {
+  saved: boolean
+  disabled: boolean
+  onClick: () => void
+}
+
+function PostSaveButton({ saved, disabled, onClick }: BookmarkProps) {
+  const background = saved ? "bg-brand-soft" : ""
+  return (
+    <button
+      type="button"
+      aria-pressed={saved}
+      disabled={disabled}
+      onClick={onClick}
+      className={`${messageAction} ${background} disabled:cursor-wait`}
+    >
+      <Icon name="bookmark" className="size-4" />
+      {saved ? "Saved" : "Save"}
+    </button>
+  )
+}
+
+export function EventMessageCard({
+  post,
+  mode,
+  bookmark,
+  unread,
+  children,
+}: {
+  post: MessagePost
+  mode: "feed" | "preview"
+  bookmark?: ReactNode
+  unread?: boolean
+  children?: ReactNode
+}) {
+  const [failedImage, setFailedImage] = useState("")
+  const [expanded, setExpanded] = useState(false)
+  const [overflows, setOverflows] = useState(false)
+  const descriptionId = useId()
+  const viewportRef = useRef<HTMLDivElement>(null)
+  const textRef = useRef<HTMLDivElement>(null)
+  const isFeed = mode === "feed"
+  const clamped = isFeed && !expanded
+  const showPoster = Boolean(post.heroImage && post.heroImage !== failedImage)
+
+  useEffect(() => {
+    const viewport = viewportRef.current
+    const text = textRef.current
+    if (!isFeed || !viewport || !text) return
+    const measure = () => {
+      const cutoff = text.getBoundingClientRect().top + viewport.clientHeight
+      if (clamped) setOverflows(text.offsetHeight > viewport.clientHeight)
+      for (const anchor of text.querySelectorAll("a")) {
+        const visible = !clamped || anchor.getBoundingClientRect().top < cutoff
+        anchor.tabIndex = visible ? 0 : -1
+      }
+    }
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(text)
+    observer.observe(viewport)
+    return () => observer.disconnect()
+  }, [clamped, isFeed, post.description])
+
+  return (
+    <article className="min-w-0 overflow-hidden rounded-2xl border border-line bg-panel text-left text-ink">
+      {!isFeed && showPoster && (
+        <img
+          src={post.heroImage}
+          alt={`Poster for ${post.title}`}
+          className="block h-auto w-full"
+          onError={() => setFailedImage(post.heroImage)}
+        />
+      )}
+      <div className="min-w-0 px-4 py-4 sm:px-5">
+        <header className="flex min-w-0 items-center gap-3 sm:gap-4">
+          {isFeed && showPoster && (
+            <img
+              src={post.heroImage}
+              alt={`Poster for ${post.title}`}
+              loading="lazy"
+              className="h-20 w-16 shrink-0 rounded-lg bg-slate-950 object-contain sm:h-24 sm:w-20"
+              onError={() => setFailedImage(post.heroImage)}
+            />
+          )}
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+              <h3 className="min-w-0 text-lg font-bold leading-snug text-navy [overflow-wrap:anywhere]">
+                {post.title}
+              </h3>
+              {unread && <UnreadPostBadge />}
+            </div>
+            <p className="mt-1 text-sm text-muted [overflow-wrap:anywhere]">
+              {postOrganizer(post)} · {eventDateLabel(post.eventDate)}
+            </p>
+            {failedImage && failedImage === post.heroImage && (
+              <p className="mt-1 text-sm text-muted">Poster unavailable.</p>
+            )}
+          </div>
+        </header>
+        <div
+          id={descriptionId}
+          ref={viewportRef}
+          className={`mt-3 text-[15px] leading-[1.6] sm:text-base ${
+            clamped ? "max-h-[12.8em] overflow-clip" : ""
+          }`}
+        >
+          <div
+            ref={textRef}
+            className="whitespace-pre-wrap [overflow-wrap:anywhere]"
+          >
+            {renderMessageText(post.description)}
+          </div>
+        </div>
+        {isFeed && (
+          <div className="mt-1 flex flex-wrap items-center gap-2">
+            {(overflows || expanded) && (
+              <button
+                type="button"
+                aria-controls={descriptionId}
+                aria-expanded={expanded}
+                className={`${messageAction} -ml-2`}
+                onClick={() => setExpanded((value) => !value)}
+              >
+                {expanded ? "Show less" : "Read more"}
+              </button>
+            )}
+            <div className="ml-auto">{bookmark}</div>
+          </div>
+        )}
+        {children}
+      </div>
+    </article>
+  )
+}
+
+export function EventFlyerDialog({
+  post,
+  onClose,
+  bookmark,
+  bookmarkError,
+}: {
+  post: SharedPost
+  onClose: () => void
+  bookmark?: ReactNode
+  bookmarkError?: string
+}) {
+  const dialogRef = useAccessibleDialog(true, onClose)
+  const [imageFailed, setImageFailed] = useState(false)
+  const showPoster = Boolean(post.heroImage && !imageFailed)
+  const parsed = scanMessageLinks(post.description)
+  const registration = parsed.links.at(-1)?.href
+  const postedDate = displayPostDate(post.createdAt ?? "", "Date unavailable")
+
+  return (
+    <div
+      className="motion-overlay fixed inset-0 z-50 grid place-items-center bg-slate-950/75 backdrop-blur-sm md:p-6"
+      onClick={onClose}
+    >
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="flyer-dialog-title"
+        tabIndex={-1}
+        className="relative grid h-dvh w-full min-w-0 max-w-5xl grid-rows-[minmax(0,1fr)_auto] overflow-hidden bg-panel text-ink shadow-2xl md:h-[min(44rem,calc(100dvh-3rem))] md:grid-cols-[minmax(0,0.9fr)_minmax(0,1fr)] md:rounded-3xl md:border md:border-line"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <AppButton
+          label="Close event flyer"
+          onClick={onClose}
+          className="absolute right-3 top-[max(0.75rem,env(safe-area-inset-top))] z-10 grid size-12 place-items-center rounded-full bg-slate-950 text-white ring-1 ring-white/60 hover:bg-slate-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand md:right-4 md:top-4"
+        >
+          <Icon name="close" className="size-5" />
+        </AppButton>
+        <div className="min-w-0 overflow-y-auto overscroll-contain md:contents">
+          <figure className="min-w-0 bg-surface md:row-span-2 md:flex md:min-h-0 md:flex-col md:border-r md:border-line">
+            {showPoster ? (
+              <div className="relative isolate h-[42svh] min-h-0 overflow-hidden bg-slate-950 md:h-auto md:flex-1">
+                <img
+                  src={post.heroImage}
+                  alt=""
+                  aria-hidden="true"
+                  className="absolute inset-0 -z-10 h-full w-full scale-110 object-cover opacity-45 blur-2xl"
+                />
+                <img
+                  src={post.heroImage}
+                  alt={`Poster for ${post.title}`}
+                  className="block h-full w-full object-contain"
+                  onError={() => setImageFailed(true)}
+                />
+              </div>
+            ) : (
+              <div className="grid min-h-48 place-items-center bg-linear-to-br from-[#101932] to-[#26345a] px-8 py-14 text-center text-white md:flex-1 md:py-8">
+                <div className="grid min-w-0 gap-3">
+                  <div className="mx-auto grid size-12 place-items-center rounded-2xl border border-indigo-200/40 bg-slate-950 text-indigo-200">
+                    <Icon name="calendar" className="size-6" />
+                  </div>
+                  <p className="text-xl font-bold leading-snug [overflow-wrap:anywhere]">
+                    {post.title}
+                  </p>
+                  {imageFailed && (
+                    <p className="text-sm text-slate-200">
+                      Poster unavailable.
+                    </p>
+                  )}
+                </div>
+              </div>
+            )}
+            <figcaption className="border-b border-line px-5 py-3 text-sm text-muted [overflow-wrap:anywhere] md:border-b-0">
+              Posted by {postOrganizer(post)} · {postedDate}
+            </figcaption>
+          </figure>
+
+          <section className="flex min-h-0 min-w-0 flex-col md:col-start-2 md:row-start-1 md:overflow-hidden">
+            <header className="border-b border-line px-5 py-5 md:max-h-[50%] md:shrink-0 md:overflow-y-auto md:py-7 md:pl-7 md:pr-20">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="inline-block max-w-full rounded-full bg-brand-soft px-3 py-1 text-xs font-bold uppercase tracking-wider text-brand [overflow-wrap:anywhere]">
+                  {post.sections.join(" · ") || "Campus event"}
+                </span>
+                <div className="ml-auto">{bookmark}</div>
+              </div>
+              <h2
+                id="flyer-dialog-title"
+                className="mt-2 text-2xl font-extrabold leading-tight tracking-tight text-navy [overflow-wrap:anywhere] lg:text-3xl"
+              >
+                {post.title}
+              </h2>
+              {bookmarkError && (
+                <p role="alert" className="mt-2 text-sm text-ink">
+                  {bookmarkError}
+                </p>
+              )}
+            </header>
+            <div
+              role="region"
+              aria-label="Event description"
+              tabIndex={0}
+              className="min-h-0 flex-1 whitespace-pre-wrap px-5 py-5 text-[15px] leading-[1.6] [overflow-wrap:anywhere] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-brand md:overflow-y-auto md:overscroll-contain md:px-7 md:text-base"
+            >
+              {renderMessageText(post.description, parsed)}
+            </div>
+          </section>
+        </div>
+        <footer
+          className={`grid min-w-0 items-stretch gap-2.5 border-t border-line bg-panel px-3 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:px-5 md:col-start-2 md:row-start-2 md:px-7 md:py-4 ${
+            registration ? "grid-cols-[minmax(0,1fr)_minmax(0,1.15fr)]" : ""
+          }`}
+        >
+          <div className="flex min-h-12 min-w-0 items-center gap-2.5 rounded-xl bg-brand-soft px-3 py-2.5 text-sm leading-tight text-ink">
+            <Icon name="calendar" className="size-5 shrink-0 text-brand" />
+            <div className="min-w-0 [overflow-wrap:anywhere]">
+              <p className="font-medium">Event date</p>
+              <p className="mt-0.5 font-bold">
+                {eventDateLabel(post.eventDate)}
+              </p>
+            </div>
+          </div>
+          {registration && (
+            <a
+              href={registration}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="flex min-h-12 min-w-0 items-center justify-center rounded-xl bg-indigo-700 px-3 py-2.5 text-center text-sm font-bold leading-tight text-white hover:bg-indigo-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand"
+            >
+              Register for the event
+            </a>
+          )}
+        </footer>
+      </div>
+    </div>
+  )
+}
+
+function usePosterDate(source: File | string | undefined) {
+  const [result, setResult] = useState<{
+    source: File | string
+    date: string
+  } | null>(null)
+
+  useEffect(() => {
+    if (!source) return
+    let cancelled = false
+    let worker: import("tesseract.js").Worker | undefined
+    const stopWorker = () => {
+      if (!worker) return
+      void worker.terminate().catch(() => undefined)
+      worker = undefined
+    }
+    const timeout = window.setTimeout(() => {
+      cancelled = true
+      stopWorker()
+      setResult({ source, date: "" })
+    }, 20_000)
+
+    void (async () => {
+      try {
+        const { createWorker, OEM } = await import("tesseract.js")
+        if (cancelled) return
+        worker = await createWorker("eng", OEM.LSTM_ONLY, {
+          errorHandler: () => undefined,
+        })
+        if (cancelled) return
+        const { data } = await worker.recognize(source)
+        if (!cancelled) setResult({ source, date: findEventDate(data.text) })
+      } catch {
+        if (!cancelled) setResult({ source, date: "" })
+      } finally {
+        window.clearTimeout(timeout)
+        stopWorker()
+      }
+    })()
+
+    return () => {
+      cancelled = true
+      window.clearTimeout(timeout)
+      stopWorker()
+    }
+  }, [source])
+
+  return {
+    date: source && result?.source === source ? result.date : "",
+    loading: Boolean(source && result?.source !== source),
+  }
+}
+
+function PostDraftPreview({
+  post,
+  poster,
+}: {
+  post: MessagePost
+  poster?: File
+}) {
+  const [posterUrl, setPosterUrl] = useState("")
+  useEffect(() => {
+    const url = poster ? URL.createObjectURL(poster) : ""
+    setPosterUrl(url)
+    return () => {
+      if (url) URL.revokeObjectURL(url)
+    }
+  }, [poster])
+
+  return (
+    <section aria-labelledby="post-preview-title">
+      <h3 id="post-preview-title" className="mb-2 text-sm font-bold text-navy">
+        Live preview
+      </h3>
+      <EventMessageCard
+        mode="preview"
+        post={{ ...post, heroImage: posterUrl || post.heroImage }}
+      />
+    </section>
+  )
 }
 
 function mergeMessages(current: TeamMessage[], incoming: TeamMessage[]) {
@@ -483,6 +976,14 @@ export default function Dashboard({
   const [chatTeam, setChatTeam] = useState<FinderSubgroup | null>(null)
   const [savedFinderSubgroups, setSavedFinderSubgroups] =
     useState<FinderSubgroup[]>([])
+  const [savedPostIds, setSavedPostIds] = useState<string[]>([])
+  const [savedPostsLoading, setSavedPostsLoading] = useState(true)
+  const [savedPostsError, setSavedPostsError] = useState("")
+  const [savedPostsRetry, setSavedPostsRetry] = useState(0)
+  const [pendingSaves, setPendingSaves] = useState<Set<string>>(new Set())
+  const [saveErrors, setSaveErrors] = useState<Record<string, string>>({})
+  const saveRevision = useRef(0)
+  const saveInFlight = useRef(new Set<string>())
   const [requestedSubgroupIds, setRequestedSubgroupIds] = useState<Set<string>>(
     new Set(),
   )
@@ -501,6 +1002,9 @@ export default function Dashboard({
     useState<SharedPost | null>(null)
   const [editingPostId, setEditingPostId] = useState<string | null>(null)
   const [notificationOpen, setNotificationOpen] = useState(false)
+  const bellRef = useRef<HTMLDivElement>(null)
+  const postReadKey = `campusconnect-read-${profile.id}`
+  const [readIds, setReadIds] = useState(() => readPostIds(postReadKey))
   const [composerError, setComposerError] = useState("")
   const [savingPost, setSavingPost] = useState(false)
   const [profileName, setProfileName] = useState(profile.name)
@@ -1034,6 +1538,77 @@ export default function Dashboard({
     }
   }
 
+  const showingSaved = activeNav === "Saved"
+  useEffect(() => {
+    let current = true
+    const revision = saveRevision.current
+    setSavedPostsLoading(true)
+    setSavedPostsError("")
+    getSavedPosts<SharedPost>()
+      .then((posts) => {
+        if (current && revision === saveRevision.current)
+          setSavedPostIds(posts.map((post) => post.id))
+      })
+      .catch(() => {
+        if (current) setSavedPostsError("Unable to load saved posts.")
+      })
+      .finally(() => {
+        if (current) setSavedPostsLoading(false)
+      })
+    return () => {
+      current = false
+    }
+  }, [
+    showingSaved,
+    profile.branch,
+    profile.year,
+    profile.section,
+    savedPostsRetry,
+  ])
+
+  useEffect(() => {
+    const sync = (event: StorageEvent) => {
+      if (event.key === postReadKey) {
+        setReadIds(readPostIds(postReadKey))
+      }
+    }
+    window.addEventListener("storage", sync)
+    return () => window.removeEventListener("storage", sync)
+  }, [postReadKey])
+
+  const markPostsRead = (ids: string[]) => {
+    const stored = readPostIds(postReadKey)
+    const next = new Set([...readIds, ...stored, ...ids])
+    setReadIds(next)
+    try {
+      localStorage.setItem(postReadKey, JSON.stringify([...next]))
+    } catch {
+      // Keep the read state for this session when browser storage is unavailable.
+    }
+  }
+
+  const togglePostSaved = async (id: string) => {
+    if (saveInFlight.current.has(id)) return
+    const saved = savedPostIds.includes(id)
+    saveInFlight.current.add(id)
+    setPendingSaves(new Set(saveInFlight.current))
+    setSaveErrors((errors) => ({ ...errors, [id]: "" }))
+    try {
+      await setPostSaved(id, !saved)
+      saveRevision.current += 1
+      setSavedPostIds((ids) =>
+        saved ? ids.filter((item) => item !== id) : [id, ...ids],
+      )
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : "Unable to update saved posts."
+      setSaveErrors((errors) => ({ ...errors, [id]: message }))
+    } finally {
+      saveInFlight.current.delete(id)
+      setPendingSaves(new Set(saveInFlight.current))
+    }
+  }
+
   const sendJoinRequest = async (subgroup: FinderSubgroup) => {
     setSendingJoinRequestId(subgroup.id)
     setFinderGroupError("")
@@ -1168,10 +1743,6 @@ export default function Dashboard({
   }
   const closeFlyerModal = () => setSelectedSharedPost(null)
   const closeTeamModal = () => setSubgroupModalOpen(false)
-  const flyerDialogRef = useAccessibleDialog(
-    Boolean(selectedSharedPost),
-    closeFlyerModal,
-  )
   const teamDialogRef = useAccessibleDialog(
     subgroupModalOpen && Boolean(selectedFinderGroup),
     closeTeamModal,
@@ -1192,52 +1763,70 @@ export default function Dashboard({
     setModalOpen(true)
   }
 
+  const existingPost = sharedPosts.find((post) => post.id === editingPostId)
+  const attachmentNames = attachments.map((file) => file.name).join("\n")
+  const classificationText = `${postTitle}\n${postDescription}\n${attachmentNames}`
+  const facultySections = ["Official", "Beyond Campus"]
+  const selectedFacultySections = postSections.filter((section) =>
+    facultySections.includes(section),
+  )
+  const draftSections =
+    role === "volunteer"
+      ? ["Clubs"]
+      : selectedFacultySections.length
+        ? selectedFacultySections
+        : inferPostSections(classificationText)
+  const club =
+    role === "volunteer"
+      ? existingPost?.club ||
+        selectedClub ||
+        inferClubFromContent(classificationText)
+      : ""
+  const emptyPostDescription =
+    "A new campus update has been shared with the community."
+  const draftPoster = attachments.find((file) => file.type.startsWith("image/"))
+  const describedDate = modalOpen ? findEventDate(postDescription) : ""
+  const posterSource = draftPoster ?? existingPost?.heroImage
+  const readPoster = modalOpen && !postEventDate && !describedDate
+  const posterDate = usePosterDate(readPoster ? posterSource : undefined)
+  const inferredDate = describedDate || posterDate.date
+  const readingDate = readPoster && posterDate.loading
+  const inferredFrom = describedDate ? "description" : "poster"
+  const dateHint = readingDate
+    ? "Reading the poster for an event date…"
+    : !postEventDate && inferredDate
+      ? `Will use ${eventDateLabel(inferredDate)} from the ${inferredFrom}.`
+      : readPoster && posterSource
+        ? "No clear date found in the description or poster. You can enter one."
+        : "Leave blank to detect the date from the description or poster."
+  const draftPost = {
+    title: postTitle.trim() || `${draftSections.join(" and ")} update`,
+    description: postDescription || emptyPostDescription,
+    sections: draftSections,
+    authorRole: existingPost?.authorRole ?? role,
+    eventDate: postEventDate || inferredDate,
+    heroImage: existingPost?.heroImage ?? "",
+    club,
+  }
+
   const publishPost = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault()
-    const existingPost = sharedPosts.find((post) => post.id === editingPostId)
-    const enteredTitle = postTitle.trim()
-    const enteredDescription = postDescription.trim()
-    const descriptionLines = enteredDescription.split(/\r?\n/)
-    const useFirstLineAsTitle =
-      !enteredTitle &&
-      descriptionLines.length > 1 &&
-      descriptionLines[0].trim().length > 0
-    const attachmentNames = attachments.map((file) => file.name).join("\n")
-    const contentForClassification = `${enteredTitle}\n${enteredDescription}\n${attachmentNames}`
-    const detectedClub = inferClubFromContent(contentForClassification)
-    const sections =
-      postSections.length > 0
-        ? postSections
-        : inferPostSections(contentForClassification, role, detectedClub)
+    if (readingDate || savingPost) return
     setSavingPost(true)
     setComposerError("")
     try {
       await onSavePost(
         {
+          ...draftPost,
           id: existingPost?.id ?? crypto.randomUUID(),
-          title:
-            enteredTitle ||
-            (useFirstLineAsTitle
-              ? descriptionLines[0].trim()
-              : `${sections.join(" and ")} update`),
-          description:
-            (useFirstLineAsTitle
-              ? descriptionLines.slice(1).join("\n").trim()
-              : enteredDescription) ||
-            "A new campus update has been shared with the community.",
-          sections,
           authorId: existingPost?.authorId ?? profile.id,
           authorName: existingPost?.authorName ?? profile.name,
-          authorRole: existingPost?.authorRole ?? role,
           attachmentCount:
             attachments.length > 0
               ? attachments.length
               : (existingPost?.attachmentCount ?? 0),
-          eventDate: postEventDate,
-          heroImage: existingPost?.heroImage ?? "",
           heroPath: existingPost?.heroPath ?? "",
           links: extractLinks(postDescription),
-          club: sections.includes("Clubs") ? detectedClub : "",
           targetYears: selectedYears,
           targetBranches: selectedBranches,
           targetClassSections: selectedClassSections,
@@ -1268,6 +1857,7 @@ export default function Dashboard({
     ["Beyond Campus", "globe"],
     ["Group Finder", "search"],
     ["Saved", "bookmark"],
+    ["My Posts", "megaphone"],
     ["My Profile", "user"],
   ] as const
   const nav = sectionNav.filter(([item]) => {
@@ -1275,6 +1865,8 @@ export default function Dashboard({
       item === "Official" || item === "Sports" || item === "Beyond Campus"
     return (
       !(role === "volunteer" && hiddenFromVolunteers) &&
+      (role === "student" || item !== "Sports") &&
+      (role === "faculty" || item !== "My Posts") &&
       (role === "student" || item !== "Group Finder")
     )
   })
@@ -1325,6 +1917,11 @@ export default function Dashboard({
       description:
         "Quickly return to announcements and activities you want to remember.",
     },
+    "My Posts": {
+      eyebrow: "Your published updates",
+      title: "My Posts",
+      description: "View, edit, and manage the posts you’ve published.",
+    },
     "My Profile": {
       eyebrow: "Account and access",
       title: "My Profile",
@@ -1340,17 +1937,22 @@ export default function Dashboard({
       }
     : (studentSectionCopy[activeNav] ?? studentSectionCopy.All)
   const normalizedQuery = query.trim().toLocaleLowerCase()
+  const showingMyPosts = activeNav === "My Posts" && role === "faculty"
+  const postsById = new Map(sharedPosts.map((post) => [post.id, post]))
+  const openedPost = selectedSharedPost
+    ? postsById.get(selectedSharedPost.id)
+    : undefined
+  const savedVisiblePosts = savedPostIds.flatMap((id) => {
+    const post = postsById.get(id)
+    return post ? [post] : []
+  })
   const visibleSharedPosts = sharedPosts.filter((post) => {
-    const appearsInSection =
-      activeNav === "All" || post.sections.includes(activeNav)
-    const reachesStudent =
-      role !== "student" ||
-      (((post.targetYears?.length ?? 0) === 0 ||
-        post.targetYears?.includes(profile.year ?? "")) &&
-        ((post.targetBranches?.length ?? 0) === 0 ||
-          post.targetBranches?.includes(profile.branch ?? "")) &&
-        ((post.targetClassSections?.length ?? 0) === 0 ||
-          post.targetClassSections?.includes(profile.section ?? "")))
+    const club = post.club?.trim()
+    const appearsInSection = showingMyPosts
+      ? post.authorId === profile.id
+      : selectedClub
+        ? club === selectedClub
+        : !club && (activeNav === "All" || post.sections.includes(activeNav))
     const searchableText = [
       post.title,
       post.description,
@@ -1361,37 +1963,104 @@ export default function Dashboard({
       .filter(Boolean)
       .join(" ")
       .toLocaleLowerCase()
-    return (
-      appearsInSection &&
-      reachesStudent &&
-      (!selectedClub || post.club === selectedClub) &&
-      (!normalizedQuery || searchableText.includes(normalizedQuery))
-    )
+    const matchesSearch =
+      !normalizedQuery || searchableText.includes(normalizedQuery)
+    return appearsInSection && matchesSearch
   })
-  const targetedPosts = sharedPosts.filter(
-    (post) =>
-      role !== "student" ||
-      (((post.targetYears?.length ?? 0) === 0 ||
-        post.targetYears?.includes(profile.year ?? "")) &&
-        ((post.targetBranches?.length ?? 0) === 0 ||
-          post.targetBranches?.includes(profile.branch ?? "")) &&
-        ((post.targetClassSections?.length ?? 0) === 0 ||
-          post.targetClassSections?.includes(profile.section ?? ""))),
-  )
   const sectionPostCount = (section: string) =>
-    targetedPosts.filter((post) => post.sections.includes(section)).length
-  const pendingNotificationCount = groupJoinRequests.filter(
+    sharedPosts.filter(
+      (post) => !post.club?.trim() && post.sections.includes(section),
+    ).length
+  const postNotifications = profileNotifications
+    ? sharedPosts
+        .filter(isAnnouncement)
+        .sort((a, b) => (b.createdAt ?? "").localeCompare(a.createdAt ?? ""))
+    : []
+  const unreadPosts = postNotifications.filter((post) => !readIds.has(post.id))
+  const unreadIds = new Set(unreadPosts.map((post) => post.id))
+  const unreadByClub = (club: string) =>
+    unreadPosts.filter((post) => post.club?.trim() === club).length
+  const unreadBySection = (section: string) =>
+    unreadPosts.filter((post) =>
+      post.club?.trim()
+        ? section === "Clubs"
+        : section === "All" || post.sections.includes(section),
+    ).length
+  const openPost = (post: SharedPost) => {
+    if (isAnnouncement(post) && !readIds.has(post.id)) markPostsRead([post.id])
+    setSelectedSharedPost(post)
+  }
+  const pendingRequests = groupJoinRequests.filter(
     (request) => request.status === "pending",
-  ).length
-  const featuredPost = visibleSharedPosts[0]
-  const featuredNoticeId = featuredPost?.id ?? "default-official-announcement"
-  const showFeaturedNotice =
-    dismissedNoticeId !== featuredNoticeId &&
-    (featuredPost
-      ? activeNav === "All" || featuredPost.sections.includes(activeNav)
-      : activeNav === "All" ||
-        (role !== "volunteer" && activeNav === "Official"))
-  const detectedPostLinks = extractLinks(postDescription)
+  )
+  const pendingNotificationCount = pendingRequests.length + unreadPosts.length
+  const hasNotifications = postNotifications.length || groupJoinRequests.length
+  const notificationLabel = pendingNotificationCount
+    ? `Notifications (${pendingNotificationCount} unread)`
+    : "Notifications"
+  const featuredPost = showingMyPosts
+    ? undefined
+    : visibleSharedPosts.find(isAnnouncement)
+  const bookmarkFor = (post: SharedPost) => (
+    <PostSaveButton
+      saved={savedPostIds.includes(post.id)}
+      disabled={savedPostsLoading || pendingSaves.has(post.id)}
+      onClick={() => void togglePostSaved(post.id)}
+    />
+  )
+  const renderPostCard = (post: SharedPost) => (
+    <EventMessageCard
+      key={post.id}
+      post={post}
+      mode="feed"
+      bookmark={bookmarkFor(post)}
+      unread={unreadIds.has(post.id)}
+    >
+      {saveErrors[post.id] && (
+        <p role="alert" className="mt-2 text-sm text-ink">
+          {saveErrors[post.id]}
+        </p>
+      )}
+      {post.legacy && post.authorId === profile.id && (
+        <p className="mt-2 text-sm text-muted">
+          Old post – attachments unavailable
+        </p>
+      )}
+      <div className="mt-2 flex flex-wrap items-center gap-2 border-t border-line pt-2">
+        <AppButton
+          label={`Open ${post.title}`}
+          onClick={() => openPost(post)}
+          className={messageAction}
+        >
+          Open post
+          <Icon name="arrow" className="size-4" />
+        </AppButton>
+        {role !== "student" && post.authorId === profile.id && (
+          <div className="ml-auto flex flex-wrap gap-1">
+            {!post.legacy && (
+              <AppButton
+                label={`Edit ${post.title}`}
+                onClick={() => editPost(post)}
+                className={messageAction}
+              >
+                <Icon name="edit" className="size-4" /> Edit
+              </AppButton>
+            )}
+            <AppButton
+              label={`Delete ${post.title}`}
+              onClick={() => {
+                const confirmText = `Delete "${post.title}" permanently?`
+                if (window.confirm(confirmText)) void onDeletePost(post)
+              }}
+              className={messageAction}
+            >
+              Delete
+            </AppButton>
+          </div>
+        )}
+      </div>
+    </EventMessageCard>
+  )
   return (
     <div className="min-h-screen bg-surface text-ink">
       <a
@@ -1445,11 +2114,9 @@ export default function Dashboard({
               >
                 <Icon name={icon} className="size-5" />
                 {item}
-                {item === "Official" && (
-                  <span className="ml-auto grid size-6 place-items-center rounded-full bg-rose-50 text-xs text-rose-600">
-                    {sectionPostCount("Official")}
-                  </span>
-                )}
+                <span className="ml-auto">
+                  <UnreadPostBadge count={unreadBySection(item)} />
+                </span>
               </AppButton>
             ))}
           </nav>
@@ -1518,9 +2185,9 @@ export default function Dashboard({
             />
           </div>
           <ThemeSwitcher theme={theme} onChange={onThemeChange} compact />
-          <div className="relative">
+          <div className="sm:relative" ref={bellRef}>
             <AppButton
-              label="Notifications"
+              label={notificationLabel}
               ariaExpanded={notificationOpen}
               onClick={() => {
                 const opening = !notificationOpen
@@ -1539,41 +2206,61 @@ export default function Dashboard({
             >
               <Icon name="bell" className="size-5" />
               {pendingNotificationCount > 0 && (
-                <span className="absolute right-1.5 top-1.5 grid min-w-4 place-items-center rounded-full border-2 border-panel bg-rose-500 px-1 text-[8px] font-extrabold leading-3 text-white">
+                <span className="absolute -right-1 -top-1 grid min-h-5 min-w-5 place-items-center rounded-full border-2 border-panel bg-rose-700 px-1 text-xs font-bold text-white">
                   {pendingNotificationCount}
                 </span>
               )}
             </AppButton>
             {notificationOpen && (
-              <div className="absolute right-0 top-full z-30 mt-3 w-80 overflow-hidden rounded-2xl border border-line bg-panel shadow-xl sm:w-96">
-                <div className="flex items-center justify-between border-b border-line px-5 py-4">
+              <div className="absolute inset-x-3 top-full z-30 mt-3 overflow-hidden rounded-2xl border border-line bg-panel shadow-xl sm:right-0 sm:left-auto sm:w-80">
+                <div className="flex items-center justify-between gap-2 border-b border-line px-3 py-3">
                   <div>
                     <p className="text-sm font-extrabold text-navy">
                       Notifications
                     </p>
-                    <p className="mt-0.5 text-[11px] text-muted">
+                    <p className="mt-0.5 text-sm text-muted">
                       {groupJoinRequests.length} team join request
                       {groupJoinRequests.length === 1 ? "" : "s"}
                     </p>
                   </div>
                   <div className="flex items-center gap-2">
                     <AppButton
-                      onClick={() => void markNotificationsRead([])}
-                      className="text-[10px] font-bold text-brand"
+                      onClick={() => {
+                        const ids = unreadPosts.map((post) => post.id)
+                        markPostsRead(ids)
+                        void markNotificationsRead([]).catch(() => undefined)
+                      }}
+                      className={messageAction}
                     >
                       Mark read
                     </AppButton>
                     <AppButton
                       label="Close notifications"
                       onClick={() => setNotificationOpen(false)}
-                      className="rounded-lg p-1.5 text-muted hover:bg-surface hover:text-ink"
+                      className="grid size-11 shrink-0 place-items-center rounded-lg text-muted hover:bg-surface hover:text-ink focus-visible:outline-2 focus-visible:outline-brand"
                     >
                       <Icon name="close" className="size-4" />
                     </AppButton>
                   </div>
                 </div>
-                {groupJoinRequests.length > 0 ? (
+                {hasNotifications > 0 ? (
                   <div className="max-h-96 overflow-y-auto p-3">
+                    {postNotifications.map((post) => (
+                      <AppButton
+                        key={post.id}
+                        onClick={() => {
+                          bellRef.current?.querySelector("button")?.focus()
+                          setNotificationOpen(false)
+                          openPost(post)
+                        }}
+                        className="mb-2 flex min-h-11 w-full items-start justify-between gap-2 rounded-xl bg-surface px-3 py-3 text-left text-sm font-semibold text-ink hover:bg-brand-soft focus-visible:outline-2 focus-visible:outline-brand"
+                      >
+                        <span className="min-w-0 [overflow-wrap:anywhere]">
+                          {postOrganizer(post)} posted: {post.title}
+                        </span>
+                        {unreadIds.has(post.id) && <UnreadPostBadge />}
+                      </AppButton>
+                    ))}
                     {groupJoinRequests.map((request) => (
                       <div
                         key={request.id}
@@ -1633,14 +2320,15 @@ export default function Dashboard({
                       No new notifications
                     </p>
                     <p className="mt-1 text-xs text-muted">
-                      Team join requests will appear here.
+                      Campus posts and team join requests will appear here.
                     </p>
                   </div>
                 )}
               </div>
             )}
           </div>
-          {role !== "student" && (
+          {(role === "volunteer" ||
+            (role === "faculty" && activeNav !== "Clubs")) && (
             <AppButton
               onClick={() => {
                 setEditingPostId(null)
@@ -1708,49 +2396,46 @@ export default function Dashboard({
             </section>
           )}
 
-          {showFeaturedNotice && (
+          {featuredPost && dismissedNoticeId !== featuredPost.id && (
             <section className="relative mb-8 overflow-hidden rounded-3xl bg-strong px-6 py-7 text-white shadow-xl shadow-strong/10 md:px-9 md:py-8">
               <div className="absolute -right-12 -top-20 size-64 rounded-full border-[40px] border-white/5" />
               <div className="absolute bottom-0 right-1/4 size-24 rounded-full bg-brand/20 blur-2xl" />
-              <div className="relative flex items-start gap-5">
-                <div className="hidden size-12 shrink-0 place-items-center rounded-2xl bg-brand text-white sm:grid">
+              <div className="relative flex items-start gap-2 sm:gap-5">
+                <div className="hidden size-12 shrink-0 place-items-center rounded-2xl bg-indigo-700 text-white sm:grid">
                   <Icon name="megaphone" />
                 </div>
-                <div className="max-w-3xl">
+                <div className="min-w-0 max-w-3xl">
                   <div className="mb-3 flex flex-wrap items-center gap-2">
-                    <span className="rounded-full bg-brand px-3 py-1 text-[11px] font-extrabold uppercase tracking-wider">
-                      {featuredPost
-                        ? featuredPost.sections.join(" · ")
-                        : "Official announcement"}
+                    <span className="max-w-full rounded-full bg-indigo-700 px-3 py-1 text-xs font-bold uppercase tracking-wider [overflow-wrap:anywhere]">
+                      {featuredPost.sections.join(" · ") ||
+                        postOrganizer(featuredPost)}
                     </span>
-                    <span className="text-xs text-white/50">
-                      {featuredPost
-                        ? `Posted ${relativePostTime(featuredPost.updatedAt ?? featuredPost.createdAt)}`
-                        : "University announcement"}
+                    <span className="text-sm text-slate-300">
+                      Posted{" "}
+                      {relativePostTime(
+                        featuredPost.updatedAt ?? featuredPost.createdAt,
+                      )}
                     </span>
+                    {unreadIds.has(featuredPost.id) && <UnreadPostBadge />}
                   </div>
-                  <h2 className="break-words text-xl font-bold md:text-2xl">
-                    {featuredPost?.title ??
-                      "Course registration for Spring 2025 opens Monday"}
+                  <h2 className="text-xl font-bold [overflow-wrap:anywhere] md:text-2xl">
+                    {featuredPost.title}
                   </h2>
-                  <p className="mt-2 line-clamp-3 max-w-2xl whitespace-pre-wrap break-words text-sm leading-relaxed text-white/65">
-                    {featuredPost?.description ??
-                      "Review your academic plan and clear any account holds before registration begins. Priority slots are available in the student portal."}
+                  <p className="mt-2 line-clamp-3 max-w-2xl whitespace-pre-wrap text-sm leading-relaxed text-slate-200 [overflow-wrap:anywhere]">
+                    {featuredPost.description}
                   </p>
                   <AppButton
-                    onClick={() =>
-                      featuredPost && setSelectedSharedPost(featuredPost)
-                    }
-                    className="mt-5 flex items-center gap-2 text-sm font-bold text-brand-light"
+                    onClick={() => openPost(featuredPost)}
+                    className="mt-3 flex min-h-11 items-center gap-2 rounded-lg text-sm font-bold text-indigo-200 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-200"
                   >
-                    {featuredPost ? "Read full post" : "Read full announcement"}{" "}
+                    Read full post
                     <Icon name="arrow" className="size-4" />
                   </AppButton>
                 </div>
                 <AppButton
                   label="Dismiss announcement"
-                  onClick={() => setDismissedNoticeId(featuredNoticeId)}
-                  className="ml-auto rounded-lg p-2 text-white/50 hover:bg-white/10 hover:text-white"
+                  onClick={() => setDismissedNoticeId(featuredPost.id)}
+                  className="ml-auto grid size-11 shrink-0 place-items-center rounded-lg text-slate-300 hover:bg-white/10 hover:text-white focus-visible:outline-2 focus-visible:outline-indigo-200"
                 >
                   <Icon name="close" className="size-5" />
                 </AppButton>
@@ -1763,110 +2448,33 @@ export default function Dashboard({
               <div className="mb-4 flex items-center justify-between gap-4">
                 <div>
                   <h2 className="text-lg font-extrabold text-navy">
-                    {selectedClub
-                      ? `Posts by ${selectedClub}`
-                      : "Recent community posts"}
+                    {showingMyPosts
+                      ? "Published posts"
+                      : selectedClub
+                        ? `Posts by ${selectedClub}`
+                        : "Recent community posts"}
                   </h2>
                   <p className="mt-1 text-sm text-muted">
-                    {selectedClub
-                      ? "Updates published specifically for this club."
-                      : "Updates published by faculty and club volunteers across CampusConnect."}
+                    {showingMyPosts
+                      ? "Only posts you’ve published."
+                      : selectedClub
+                        ? "Updates published specifically for this club."
+                        : "Updates published by faculty and club volunteers across CampusConnect."}
                   </p>
                 </div>
-                <span className="rounded-full bg-brand-soft px-3 py-2 text-xs font-bold text-brand">
-                  {visibleSharedPosts.length} posts
+                <span className="shrink-0 rounded-full bg-brand-soft px-3 py-2 text-xs font-bold text-brand">
+                  {postCount(visibleSharedPosts.length)}
                 </span>
               </div>
-              <div className="grid gap-4 lg:grid-cols-2">
-                {visibleSharedPosts.map((post) => (
-                  <div key={post.id} className="relative">
-                    <AppButton
-                      label={`Open ${post.title}`}
-                      onClick={() => setSelectedSharedPost(post)}
-                      className="group h-full w-full rounded-2xl border border-line bg-panel p-5 text-left shadow-sm hover:-translate-y-0.5 hover:border-brand/30 hover:shadow-md"
-                    >
-                      <div className="flex items-start gap-4">
-                        <div className="grid size-11 shrink-0 place-items-center rounded-xl bg-brand-soft text-[10px] font-extrabold text-brand">
-                          {post.authorRole === "faculty" ? "FM" : "CV"}
-                        </div>
-                        <div className="min-w-0 flex-1">
-                          <div
-                            className={`flex flex-wrap items-center gap-2 ${
-                              post.authorId === profile.id ? "pr-32" : ""
-                            }`}
-                          >
-                            <span className="rounded-full bg-surface px-2.5 py-1 text-[10px] font-bold text-brand">
-                              {post.sections.join(" · ")}
-                            </span>
-                            <span className="text-[10px] font-medium text-muted">
-                              {relativePostTime(
-                                post.updatedAt ?? post.createdAt,
-                              )}
-                            </span>
-                          </div>
-                          <h2 className="mt-4 break-words text-base font-extrabold leading-snug text-navy">
-                            {post.title}
-                          </h2>
-                          <p className="mt-2 line-clamp-3 break-words text-xs leading-relaxed text-muted">
-                            {post.description}
-                          </p>
-                          {post.legacy && post.authorId === profile.id && (
-                            <p className="mt-2 text-xs font-bold text-muted">
-                              Old post - attachments unavailable
-                            </p>
-                          )}
-                          <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-line pt-4">
-                            <span className="text-[11px] font-bold text-muted">
-                              Posted by{" "}
-                              {post.authorRole === "faculty"
-                                ? "Faculty"
-                                : "Club Volunteer"}
-                            </span>
-                            <span className="flex items-center gap-2 text-[10px] font-bold text-brand">
-                              {post.attachmentCount > 0 &&
-                                `${post.attachmentCount} attachment${
-                                  post.attachmentCount === 1 ? "" : "s"
-                                } · `}
-                              Open flyer{" "}
-                              <Icon
-                                name="arrow"
-                                className="size-3 transition-transform group-hover:translate-x-0.5"
-                              />
-                            </span>
-                          </div>
-                        </div>
-                      </div>
-                    </AppButton>
-                    {role !== "student" && post.authorId === profile.id && (
-                      <div className="absolute right-4 top-4 z-10 flex gap-2">
-                        {!post.legacy && (
-                          <AppButton
-                            label={`Edit ${post.title}`}
-                            onClick={() => editPost(post)}
-                            className="flex items-center gap-1.5 rounded-lg border border-line bg-panel px-2.5 py-2 text-[10px] font-bold text-brand shadow-sm hover:border-brand hover:bg-brand-soft"
-                          >
-                            <Icon name="edit" className="size-3.5" /> Edit
-                          </AppButton>
-                        )}
-                        <AppButton
-                          label={`Delete ${post.title}`}
-                          onClick={() => {
-                            if (
-                              window.confirm(
-                                `Delete "${post.title}"? This cannot be undone.`,
-                              )
-                            )
-                              void onDeletePost(post)
-                          }}
-                          className="grid size-8 place-items-center rounded-lg border border-line bg-panel text-rose-600 shadow-sm hover:border-rose-300 hover:bg-rose-50"
-                        >
-                          <Icon name="close" className="size-3.5" />
-                        </AppButton>
-                      </div>
-                    )}
-                  </div>
-                ))}
+              <div className="grid items-start gap-4 lg:grid-cols-2">
+                {visibleSharedPosts.map(renderPostCard)}
               </div>
+            </section>
+          )}
+
+          {showingMyPosts && !normalizedQuery && !visibleSharedPosts.length && (
+            <section className="rounded-2xl border border-line bg-panel p-6 text-sm text-ink">
+              You haven’t published any posts yet.
             </section>
           )}
 
@@ -1903,28 +2511,28 @@ export default function Dashboard({
                   [
                     "Official",
                     "shield",
-                    `${sectionPostCount("Official")} posts`,
+                    postCount(sectionPostCount("Official")),
                     "Verified university updates",
                     "bg-violet-50 text-violet-700",
                   ],
                   [
                     "Clubs",
                     "users",
-                    `${sectionPostCount("Clubs")} posts`,
+                    postCount(sectionPostCount("Clubs")),
                     "Societies and student communities",
                     "bg-amber-50 text-amber-700",
                   ],
                   [
                     "Sports",
                     "calendar",
-                    `${sectionPostCount("Sports")} posts`,
+                    postCount(sectionPostCount("Sports")),
                     "Games, trials, and recreation",
                     "bg-emerald-50 text-emerald-700",
                   ],
                   [
                     "Beyond Campus",
                     "globe",
-                    `${sectionPostCount("Beyond Campus")} posts`,
+                    postCount(sectionPostCount("Beyond Campus")),
                     "Internships, competitions, and scholarships",
                     "bg-cyan-50 text-cyan-700",
                   ],
@@ -1957,6 +2565,7 @@ export default function Dashboard({
                       title === "Beyond Campus"
                     return (
                       !(role === "volunteer" && hiddenFromVolunteers) &&
+                      (role === "student" || title !== "Sports") &&
                       (role === "student" || title !== "Group Finder")
                     )
                   })
@@ -1972,10 +2581,13 @@ export default function Dashboard({
                         >
                           <Icon name={icon as IconName} className="size-5" />
                         </div>
-                        <Icon
-                          name="arrow"
-                          className="size-4 text-slate-300 transition group-hover:translate-x-0.5 group-hover:text-brand"
-                        />
+                        <div className="flex items-center gap-2">
+                          <UnreadPostBadge count={unreadBySection(title)} />
+                          <Icon
+                            name="arrow"
+                            className="size-4 text-muted transition group-hover:translate-x-0.5 group-hover:text-brand"
+                          />
+                        </div>
                       </div>
                       <p className="mt-4 text-sm font-extrabold text-navy">
                         {title}
@@ -2017,9 +2629,12 @@ export default function Dashboard({
                         >
                           {initials}
                         </div>
-                        <span className="rounded-full bg-surface px-3 py-1 text-[10px] font-bold text-muted">
-                          {category}
-                        </span>
+                        <div className="flex flex-wrap items-center justify-end gap-2">
+                          <span className="rounded-full bg-surface px-3 py-1 text-xs font-bold text-muted">
+                            {category}
+                          </span>
+                          <UnreadPostBadge count={unreadByClub(name)} />
+                        </div>
                       </div>
                       <h2 className="mt-5 text-base font-extrabold leading-snug text-navy">
                         {name}
@@ -2049,10 +2664,10 @@ export default function Dashboard({
                   <Icon name="megaphone" className="size-6" />
                 </div>
                 <h2 className="mt-5 text-lg font-extrabold text-navy">
-                  No posts from this club yet
+                  Posts by {selectedClub}
                 </h2>
                 <p className="mx-auto mt-2 max-w-md text-sm leading-relaxed text-muted">
-                  Published updates from {selectedClub} will appear here.
+                  No matching posts from this club.
                 </p>
               </section>
             )}
@@ -2486,7 +3101,51 @@ export default function Dashboard({
             </section>
           )}
 
+          {activeNav === "Saved" && (
+            <section className="mb-8" aria-labelledby="saved-posts-title">
+              <div className="mb-4 flex items-center justify-between gap-3">
+                <h2
+                  id="saved-posts-title"
+                  className="text-lg font-extrabold text-navy"
+                >
+                  Saved posts
+                </h2>
+                <span className="rounded-full bg-brand-soft px-3 py-1.5 text-xs font-bold text-brand">
+                  {postCount(savedVisiblePosts.length)}
+                </span>
+              </div>
+              {savedPostsError && (
+                <div className="mb-3 flex flex-wrap items-center gap-2 rounded-2xl border border-line bg-panel px-4 py-2">
+                  <p role="alert" className="text-sm text-ink">
+                    {savedPostsError}
+                  </p>
+                  <AppButton
+                    className={messageAction}
+                    onClick={() => setSavedPostsRetry((value) => value + 1)}
+                  >
+                    Retry
+                  </AppButton>
+                </div>
+              )}
+              {savedVisiblePosts.length > 0 ? (
+                <div className="grid items-start gap-4 lg:grid-cols-2">
+                  {savedVisiblePosts.map(renderPostCard)}
+                </div>
+              ) : !savedPostsError ? (
+                <p
+                  role="status"
+                  className="rounded-2xl border border-line bg-panel p-4 text-sm text-muted"
+                >
+                  {savedPostsLoading
+                    ? "Loading saved posts…"
+                    : "Posts you save will appear here."}
+                </p>
+              ) : null}
+            </section>
+          )}
+
           {activeNav === "Saved" &&
+            role === "student" &&
             (savedFinderSubgroups.length > 0 ? (
               <section>
                 <div className="mb-5">
@@ -2549,7 +3208,7 @@ export default function Dashboard({
                   <Icon name="bookmark" className="size-6" />
                 </div>
                 <h2 className="mt-5 text-lg font-extrabold text-navy">
-                  Nothing saved yet
+                  No saved teams yet
                 </h2>
                 <p className="mx-auto mt-2 max-w-md text-sm leading-relaxed text-muted">
                   Teams you save from Group Finder will appear here.
@@ -3424,168 +4083,14 @@ export default function Dashboard({
         </div>
       )}
 
-      {selectedSharedPost && (
-        <div
-          className="motion-overlay fixed inset-0 z-50 grid place-items-center overflow-y-auto bg-strong/70 p-5 backdrop-blur-sm"
-          onClick={closeFlyerModal}
-        >
-          <div
-            ref={flyerDialogRef}
-            role="dialog"
-            aria-modal="true"
-            aria-label={`Post details: ${selectedSharedPost.title}`}
-            tabIndex={-1}
-            className="motion-dialog relative isolate my-auto max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-3xl bg-strong text-white shadow-2xl"
-            onClick={(event) => event.stopPropagation()}
-          >
-            {selectedSharedPost.heroImage && (
-              <div className="absolute inset-0 z-0 overflow-hidden">
-                <img
-                  src={selectedSharedPost.heroImage}
-                  alt=""
-                  className="h-full w-full scale-110 object-cover opacity-60 blur-2xl"
-                />
-                <div className="absolute inset-0 bg-strong/50" />
-              </div>
-            )}
-            <AppButton
-              label="Close event flyer"
-              onClick={closeFlyerModal}
-              className="absolute right-5 top-5 z-10 rounded-xl bg-white/10 p-2 text-white/70 backdrop-blur hover:bg-white/20 hover:text-white"
-            >
-              <Icon name="close" />
-            </AppButton>
-
-            {selectedSharedPost.heroImage ? (
-              <div className="relative z-[1] overflow-hidden border-b border-white/10 bg-black/20">
-                <img
-                  src={selectedSharedPost.heroImage}
-                  alt=""
-                  className="absolute inset-0 h-full w-full scale-110 object-cover opacity-65 blur-2xl"
-                />
-                <div className="absolute inset-0 bg-black/20" />
-                <img
-                  src={selectedSharedPost.heroImage}
-                  alt={selectedSharedPost.title}
-                  className="relative z-[1] max-h-[70vh] w-full object-contain"
-                />
-              </div>
-            ) : (
-              <div className="relative z-[1] overflow-hidden border-b border-white/10 px-7 pb-10 pt-7 sm:px-10 sm:pb-12 sm:pt-9">
-                <div className="flex flex-wrap items-center gap-2 pr-12">
-                  <span className="rounded-full bg-brand px-3 py-1.5 text-[10px] font-extrabold uppercase tracking-wider text-white">
-                    {selectedSharedPost.sections.join(" · ")}
-                  </span>
-                  <span className="rounded-full border border-white/15 bg-white/5 px-3 py-1.5 text-[10px] font-bold uppercase tracking-wider text-white/65">
-                    Campus event flyer
-                  </span>
-                </div>
-                <div className="mt-12 grid size-14 place-items-center rounded-2xl bg-white/10 text-brand-light">
-                  <Icon name="calendar" className="size-7" />
-                </div>
-                <p className="mt-8 text-xs font-extrabold uppercase tracking-[0.24em] text-brand-light">
-                  You’re invited
-                </p>
-                <h2
-                  id="flyer-dialog-title"
-                  className="mt-3 max-w-xl break-words text-2xl font-extrabold leading-tight tracking-tight sm:text-4xl"
-                >
-                  {selectedSharedPost.title}
-                </h2>
-              </div>
-            )}
-
-            <div className="relative z-[1] grid gap-4 px-7 py-7 sm:grid-cols-2 sm:px-10 sm:py-8">
-              <div className="rounded-2xl border border-white/10 bg-white/5 p-5">
-                <div className="flex items-center gap-3 text-brand-light">
-                  <Icon name="calendar" className="size-5" />
-                  <span className="text-[10px] font-extrabold uppercase tracking-wider">
-                    Event date
-                  </span>
-                </div>
-                <p className="mt-3 text-sm font-extrabold leading-relaxed text-white">
-                  {selectedSharedPost.eventDate
-                    ? new Date(
-                        `${selectedSharedPost.eventDate}T00:00:00`,
-                      ).toLocaleDateString("en-US", {
-                        weekday: "long",
-                        month: "long",
-                        day: "numeric",
-                        year: "numeric",
-                      })
-                    : "Date to be announced"}
-                </p>
-              </div>
-              <div className="rounded-2xl border border-white/10 bg-white/5 p-5">
-                <div className="flex items-center gap-3 text-brand-light">
-                  <Icon name="users" className="size-5" />
-                  <span className="text-[10px] font-extrabold uppercase tracking-wider">
-                    Presented by
-                  </span>
-                </div>
-                <p className="mt-3 text-sm font-extrabold text-white">
-                  {selectedSharedPost.authorRole === "faculty"
-                    ? "Northwood University Faculty"
-                    : "Campus Club Volunteer"}
-                </p>
-              </div>
-              <div className="flex min-w-0 max-w-full items-start gap-3 overflow-hidden rounded-2xl border border-white/10 bg-white/5 p-5 sm:col-span-2">
-                <div className="grid size-10 shrink-0 place-items-center rounded-xl bg-brand/20 text-brand-light">
-                  <Icon name="megaphone" className="size-5" />
-                </div>
-                <div className="min-w-0 flex-1">
-                  <p className="text-[10px] font-extrabold uppercase tracking-wider text-brand-light">
-                    Message from the post creator
-                  </p>
-                  <p className="mt-2 max-h-40 w-full max-w-full overflow-x-hidden overflow-y-auto whitespace-pre-wrap break-words pr-2 text-sm leading-relaxed text-white/70 [overflow-wrap:anywhere]">
-                    <LinkifiedText text={selectedSharedPost.description} />
-                  </p>
-                </div>
-              </div>
-              {selectedSharedPost.links.length > 0 && (
-                <div className="min-w-0 rounded-2xl border border-white/10 bg-white/5 p-5 sm:col-span-2">
-                  <div className="flex items-center gap-3 text-brand-light">
-                    <Icon name="globe" className="size-5" />
-                    <span className="text-[10px] font-extrabold uppercase tracking-wider">
-                      Related links
-                    </span>
-                  </div>
-                  <div className="mt-3 space-y-2">
-                    {selectedSharedPost.links.map((link) => {
-                      const href = safeExternalUrl(link)
-                      return href ? (
-                        <a
-                          key={link}
-                          href={href}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="flex min-w-0 items-center justify-between gap-3 rounded-xl border border-white/10 bg-white/5 px-4 py-3 text-xs font-bold text-brand-light transition hover:border-brand-light/40 hover:bg-white/10 hover:text-white"
-                        >
-                          <span className="truncate">
-                            {link.replace(/^https?:\/\//, "")}
-                          </span>
-                          <Icon name="arrow" className="size-4 shrink-0" />
-                        </a>
-                      ) : (
-                        <span
-                          key={link}
-                          className="block truncate rounded-xl border border-white/10 bg-white/5 px-4 py-3 text-xs text-white/70"
-                        >
-                          {link}
-                        </span>
-                      )
-                    })}
-                  </div>
-                </div>
-              )}
-            </div>
-
-            <div className="relative z-[1] flex items-center justify-between gap-4 border-t border-white/10 px-7 py-5 text-[10px] font-bold uppercase tracking-wider text-white/40 sm:px-10">
-              <span>Northwood University</span>
-              <span>CampusConnect</span>
-            </div>
-          </div>
-        </div>
+      {openedPost && (
+        <EventFlyerDialog
+          key={openedPost.id}
+          post={openedPost}
+          onClose={closeFlyerModal}
+          bookmark={bookmarkFor(openedPost)}
+          bookmarkError={saveErrors[openedPost.id]}
+        />
       )}
 
       {role === "student" && chatTeam && (
@@ -3787,17 +4292,25 @@ export default function Dashboard({
                     className="w-full rounded-xl border border-line bg-surface px-4 py-3 text-sm outline-none transition placeholder:text-slate-400 focus:border-brand focus:bg-panel focus:ring-4 focus:ring-brand-soft"
                   />
                 </label>
-                <MultiSelect
-                  label="Sections (optional — auto-detected)"
-                  options={
-                    role === "volunteer"
-                      ? ["Clubs", "Beyond Campus"]
-                      : ["Official", "Clubs", "Sports", "Beyond Campus"]
-                  }
-                  selected={postSections}
-                  onChange={setPostSections}
-                  allLabel="Auto-detect sections"
-                />
+                {role === "volunteer" ? (
+                  <div>
+                    <p className="mb-2 text-sm font-bold text-ink">Section</p>
+                    <p className="rounded-xl border border-line bg-surface px-4 py-3 text-sm font-semibold text-ink">
+                      {club ? `Clubs · ${club}` : "Clubs"}
+                    </p>
+                    <p className="mt-1 text-sm text-muted">
+                      Club Volunteers publish only in Clubs.
+                    </p>
+                  </div>
+                ) : (
+                  <MultiSelect
+                    label="Sections (optional — auto-detected)"
+                    options={facultySections}
+                    selected={selectedFacultySections}
+                    onChange={setPostSections}
+                    allLabel="Auto-detect sections"
+                  />
+                )}
                 <label className="block">
                   <span className="mb-2 block text-xs font-bold text-ink">
                     Event date{" "}
@@ -3805,10 +4318,18 @@ export default function Dashboard({
                   </span>
                   <input
                     value={postEventDate}
+                    aria-describedby="event-date-help"
                     onChange={(event) => setPostEventDate(event.target.value)}
                     type="date"
                     className="w-full rounded-xl border border-line bg-surface px-4 py-3 text-sm outline-none transition focus:border-brand focus:bg-panel focus:ring-4 focus:ring-brand-soft"
                   />
+                  <span
+                    id="event-date-help"
+                    role="status"
+                    className="mt-1 block text-sm text-muted"
+                  >
+                    {dateHint}
+                  </span>
                 </label>
                 <div className="rounded-2xl border border-line bg-surface p-4 sm:col-span-2">
                   <div className="mb-4">
@@ -3859,31 +4380,19 @@ export default function Dashboard({
                   <textarea
                     value={postDescription}
                     onChange={(event) => setPostDescription(event.target.value)}
-                    rows={4}
+                    rows={9}
+                    aria-describedby="post-format-help"
                     placeholder="Add all the important details your audience needs..."
-                    className="w-full resize-none rounded-xl border border-line bg-surface px-4 py-3 text-sm outline-none transition placeholder:text-slate-400 focus:border-brand focus:bg-panel focus:ring-4 focus:ring-brand-soft"
+                    className="min-h-56 w-full resize-y rounded-xl border border-line bg-surface px-4 py-3 text-base leading-[1.6] text-ink placeholder:text-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand"
                   />
+                  <span
+                    id="post-format-help"
+                    className="mt-1 block text-sm text-muted"
+                  >
+                    Use *bold*, _italic_, and ~strikethrough~ on a single line.
+                    Put the registration link last.
+                  </span>
                 </label>
-                {detectedPostLinks.length > 0 && (
-                  <div className="rounded-2xl border border-line bg-surface p-4 sm:col-span-2">
-                    <div className="flex items-center gap-2">
-                      <Icon name="globe" className="size-4 text-brand" />
-                      <p className="text-xs font-extrabold text-navy">
-                        Detected links
-                      </p>
-                    </div>
-                    <div className="mt-3 space-y-2">
-                      {detectedPostLinks.map((link) => (
-                        <div
-                          key={link}
-                          className="truncate rounded-lg bg-panel px-3 py-2 text-[11px] font-semibold text-brand"
-                        >
-                          {link}
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
               </div>
 
               <div>
@@ -3951,6 +4460,8 @@ export default function Dashboard({
                 )}
               </div>
 
+              <PostDraftPreview post={draftPost} poster={draftPoster} />
+
               <div className="flex flex-col-reverse gap-3 border-t border-line pt-5 sm:flex-row sm:justify-between">
                 <AppButton
                   onClick={closePostModal}
@@ -3960,13 +4471,16 @@ export default function Dashboard({
                 </AppButton>
                 <AppButton
                   type="submit"
+                  disabled={savingPost || readingDate}
                   className="flex items-center justify-center gap-2 rounded-xl bg-brand px-6 py-3 text-xs font-bold text-white shadow-sm hover:bg-brand-dark"
                 >
-                  {savingPost
-                    ? "Saving..."
-                    : editingPostId
-                      ? "Save changes"
-                      : "Publish post"}{" "}
+                  {readingDate
+                    ? "Checking poster…"
+                    : savingPost
+                      ? "Saving..."
+                      : editingPostId
+                        ? "Save changes"
+                        : "Publish post"}{" "}
                   <Icon name="arrow" className="size-4" />
                 </AppButton>
               </div>

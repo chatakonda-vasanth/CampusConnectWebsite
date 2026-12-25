@@ -2,7 +2,7 @@ export type SecurityRole = "student" | "faculty" | "volunteer"
 
 const postSectionsByRole: Record<Exclude<SecurityRole, "student">, ReadonlySet<string>> =
   {
-    faculty: new Set(["Official", "Clubs", "Sports", "Beyond Campus"]),
+    faculty: new Set(["Official", "Beyond Campus"]),
     volunteer: new Set(["Clubs"]),
   }
 
