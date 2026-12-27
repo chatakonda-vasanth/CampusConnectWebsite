@@ -38,6 +38,7 @@ type FixtureAuthUser = {
 
 function fixture(enableDaily = false) {
   const rows = new Map<string, unknown>()
+  const loginAttempts = new Map<string, number>()
   const savedPostRows: SavedPostRow[] = []
   const kv: AppDependencies["kv"] = {
     get: async (key) => structuredClone(rows.get(key)),
@@ -166,7 +167,14 @@ function fixture(enableDaily = false) {
       },
     },
     async rpc(name: string, args: Record<string, unknown>) {
-      if (name === "consume_rate_limit") return { data: true, error: null }
+      if (name === "consume_rate_limit") {
+        const key = String(args.p_key)
+        if (!key.startsWith("login-")) return { data: true, error: null }
+        assert.equal(args.p_window_seconds, 15 * 60)
+        const count = (loginAttempts.get(key) ?? 0) + 1
+        loginAttempts.set(key, count)
+        return { data: count <= Number(args.p_limit), error: null }
+      }
       const member =
         args.p_team_id === postId &&
         ["student", "teammate"].includes(String(args.p_user_id))
@@ -407,10 +415,10 @@ const protectedRoutes = [
   ["GET", "/posts/saved", "observer"],
   ["POST", "/posts/:id/save", "observer"],
   ["DELETE", "/posts/:id/save", "observer"],
-  ["PUT", "/posts/:id", "student"],
+  ["PUT", "/posts/:id", "observer"],
   ["DELETE", "/posts/:id", "student"],
-  ["POST", "/uploads", "student"],
-  ["POST", "/uploads/cleanup", "student"],
+  ["POST", "/uploads", "observer"],
+  ["POST", "/uploads/cleanup", "observer"],
 ] as const
 
 test("authorization cases account for every registered endpoint", () => {
@@ -809,6 +817,54 @@ test("volunteers can publish to Clubs but not other sections", async () => {
   assert.equal(clubPost.status, 200)
 })
 
+function signInFrom(
+  app: ReturnType<typeof createApp>,
+  identifier: string,
+  ip: string,
+) {
+  return app.request(`${route}/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "CF-Connecting-IP": ip },
+    body: JSON.stringify({
+      role: "faculty",
+      identifier,
+      password: "test-password",
+    }),
+  })
+}
+
+test("sign-in limits each account and IP pair to ten attempts", async () => {
+  const { app } = fixture()
+  const ip = "192.0.2.1"
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const response = await signInFrom(app, "faculty", ip)
+    assert.equal(response.status, 200)
+  }
+  const blocked = await signInFrom(app, " FACULTY@campusconnect.local ", ip)
+  assert.equal(blocked.status, 429)
+  assert.deepEqual(await blocked.json(), {
+    error: "Too many sign-in attempts. Please try again later.",
+  })
+  assert.equal((await signInFrom(app, "other-faculty", ip)).status, 200)
+  assert.equal((await signInFrom(app, "faculty", "192.0.2.2")).status, 200)
+})
+
+test("sign-in limits each IP to 300 attempts across accounts", async () => {
+  const { app } = fixture()
+  const ip = "192.0.2.1"
+  for (let attempt = 0; attempt < 300; attempt++) {
+    const identifier = `unknown-${Math.floor(attempt / 10)}`
+    const response = await signInFrom(app, identifier, ip)
+    assert.equal(response.status, 401)
+  }
+  const blocked = await signInFrom(app, "faculty", ip)
+  assert.equal(blocked.status, 429)
+  assert.deepEqual(await blocked.json(), {
+    error: "Too many sign-in attempts. Please try again later.",
+  })
+  assert.equal((await signInFrom(app, "faculty", "192.0.2.2")).status, 200)
+})
+
 test("staff portals reject self-selected metadata and stale staff roles", async () => {
   for (const role of ["faculty", "volunteer"] as const) {
     const { authUsers, kv, request } = fixture()
@@ -931,7 +987,7 @@ test("volunteer writes use the current assigned club and require post ownership"
   }
 })
 
-test("student club preferences never grant posting permission", async () => {
+test("student club preferences never grant club posting permission", async () => {
   const { kv, request, seedPost, student } = fixture()
   const body = { ...samplePost, sections: ["Clubs"], club: "English Club" }
   await kv.set("profile:student", {
@@ -952,6 +1008,36 @@ test("student club preferences never grant posting permission", async () => {
     (await request("DELETE", `/posts/${postId}`, "student")).status,
     403,
   )
+})
+
+test("students can create posts in Sports only", async () => {
+  const { kv, request } = fixture()
+  const path = `/posts/${postId}`
+  for (const fields of [
+    { sections: ["Official"] },
+    { sections: ["Beyond Campus"] },
+    { sections: ["Sports", "Official"] },
+    { sections: ["Sports"], club: "English Club" },
+  ]) {
+    const response = await request("PUT", path, "student", {
+      ...samplePost,
+      ...fields,
+    })
+    assert.equal(response.status, 403)
+    assert.equal(await kv.get(`post:${postId}`), undefined)
+  }
+  const body = { ...samplePost, sections: ["Sports"], authorRole: "faculty" }
+  const created = await request("PUT", path, "student", body)
+  assert.equal(created.status, 200)
+  const { post } = await created.json()
+  assert.deepEqual(post.sections, ["Sports"])
+  assert.equal(post.authorId, "student")
+  assert.equal(post.authorRole, "student")
+  assert.equal(post.club, null)
+  const feed = await request("GET", "/posts", "teammate")
+  const { posts } = await feed.json()
+  assert.ok(posts.some((entry: { id: string }) => entry.id === postId))
+  assert.equal((await request("PUT", path, "student", body)).status, 403)
 })
 
 test("faculty can publish in Official and Beyond Campus only", async () => {

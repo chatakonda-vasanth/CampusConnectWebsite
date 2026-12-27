@@ -1,10 +1,10 @@
 export type SecurityRole = "student" | "faculty" | "volunteer"
 
-const postSectionsByRole: Record<Exclude<SecurityRole, "student">, ReadonlySet<string>> =
-  {
-    faculty: new Set(["Official", "Beyond Campus"]),
-    volunteer: new Set(["Clubs"]),
-  }
+const postSectionsByRole: Record<SecurityRole, ReadonlySet<string>> = {
+  student: new Set(["Sports"]),
+  faculty: new Set(["Official", "Beyond Campus"]),
+  volunteer: new Set(["Clubs"]),
+}
 
 interface TargetedPost {
   targetYears?: unknown
@@ -134,7 +134,7 @@ export function isValidProfileAssetPath(
 }
 
 export function canPublishPostSections(role: SecurityRole, sections: string[]) {
-  if (role === "student" || sections.length === 0) return false
+  if (sections.length === 0) return false
   return sections.every((section) => postSectionsByRole[role].has(section))
 }
 

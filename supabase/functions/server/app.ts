@@ -6,6 +6,7 @@ import { isBeyondCategory } from "./beyondCategory.ts"
 import { createDailyClient, type DailyRoom } from "./daily.ts"
 import {
   SecurityPolicyError,
+  canPublishPostSections,
   canRemoveLegacyPostAttachment,
   enforcePostWritePolicy,
   extractValidatedHttpLinks,
@@ -704,18 +705,21 @@ export function createApp({
       ) {
         return errorResponse(c, "Enter your account ID and password.")
       }
-      if (
-        !(await enforceRateLimit(
-          await rateLimitKey("login", c),
-          20,
-          15 * 60 * 1000,
-        ))
-      ) {
-        return errorResponse(
+      const loginWindowMs = 15 * 60 * 1000
+      const tooManyAttempts = () =>
+        errorResponse(
           c,
           "Too many sign-in attempts. Please try again later.",
           429,
         )
+      if (
+        !(await enforceRateLimit(
+          await rateLimitKey("login-ip", c),
+          300,
+          loginWindowMs,
+        ))
+      ) {
+        return tooManyAttempts()
       }
       let email = identifier
       if (role !== "student") {
@@ -725,6 +729,15 @@ export function createApp({
           (identifier.includes("@")
             ? identifier
             : `${identifier}@campusconnect.local`)
+      }
+      if (
+        !(await enforceRateLimit(
+          await rateLimitKey("login-account-ip", c, email.trim().toLowerCase()),
+          10,
+          loginWindowMs,
+        ))
+      ) {
+        return tooManyAttempts()
       }
       const { data, error } = await publicClient().auth.signInWithPassword({
         email,
@@ -1946,7 +1959,11 @@ export function createApp({
   })
 
   app.put(`${route}/posts/:id`, async (c) => {
-    const authorization = await requireRole(c, ["faculty", "volunteer"])
+    const authorization = await requireRole(c, [
+      "student",
+      "faculty",
+      "volunteer",
+    ])
     if (authorization instanceof Response) return authorization
     const profile = authorization
     if (profile.role === "volunteer" && !profile.club)
@@ -1979,6 +1996,13 @@ export function createApp({
         throw new ValidationError()
       }
       const existingPost = await kv.get(`post:${id}`)
+      if (profile.role === "student" && existingPost) {
+        return errorResponse(
+          c,
+          "Students can only create new Sports posts.",
+          403,
+        )
+      }
       const body = await c.req.json<Record<string, any>>()
       if (
         profile.role === "volunteer" &&
@@ -2013,6 +2037,12 @@ export function createApp({
           }),
         ),
       ]
+      if (
+        profile.role === "student" &&
+        (!canPublishPostSections("student", sections) || sanitizeText(body.club))
+      ) {
+        return errorResponse(c, "Students can only publish in Sports.", 403)
+      }
       const targetYears = parseTargetArray(
         body.targetYears,
         allowedYears,
@@ -2200,7 +2230,11 @@ export function createApp({
   })
 
   app.post(`${route}/uploads`, async (c) => {
-    const authorization = await requireRole(c, ["faculty", "volunteer"])
+    const authorization = await requireRole(c, [
+      "student",
+      "faculty",
+      "volunteer",
+    ])
     if (authorization instanceof Response) return authorization
     const profile = authorization
     if (
@@ -2292,7 +2326,11 @@ export function createApp({
   })
 
   app.post(`${route}/uploads/cleanup`, async (c) => {
-    const authorization = await requireRole(c, ["faculty", "volunteer"])
+    const authorization = await requireRole(c, [
+      "student",
+      "faculty",
+      "volunteer",
+    ])
     if (authorization instanceof Response) return authorization
     const profile = authorization
     try {

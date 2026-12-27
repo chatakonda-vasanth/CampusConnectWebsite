@@ -192,7 +192,12 @@ function renderMessageText(text: string, parsed = scanMessageLinks(text)) {
 type MessagePost = Pick<SharedPost, "title" | "description" | "club" | "authorRole" | "eventDate" | "heroImage">
 
 function postOrganizer(post: MessagePost) {
-  const fallback = post.authorRole === "faculty" ? "Faculty" : "Club volunteer"
+  const fallback =
+    post.authorRole === "faculty"
+      ? "Faculty"
+      : post.authorRole === "student"
+        ? "Student"
+        : "Club volunteer"
   return post.club?.trim() || fallback
 }
 
@@ -1758,13 +1763,22 @@ export default function Dashboard({
     setSelectedBranches([])
     setSelectedClassSections([])
   }
+  const canCreateSportsPost = role === "student" && activeNav === "Sports"
+  const postComposerOpen =
+    modalOpen && (role !== "student" || canCreateSportsPost)
+  const openPostComposer = () => {
+    closePostModal()
+    setComposerError("")
+    setPostSections(activeNav === "Beyond Campus" ? ["Beyond Campus"] : [])
+    setModalOpen(true)
+  }
   const closeFlyerModal = () => setSelectedSharedPost(null)
   const closeTeamModal = () => setSubgroupModalOpen(false)
   const teamDialogRef = useAccessibleDialog(
     subgroupModalOpen && Boolean(selectedFinderGroup),
     closeTeamModal,
   )
-  const postDialogRef = useAccessibleDialog(modalOpen, closePostModal)
+  const postDialogRef = useAccessibleDialog(postComposerOpen, closePostModal)
 
   const editPost = (post: SharedPost) => {
     setEditingPostId(post.id)
@@ -1790,11 +1804,13 @@ export default function Dashboard({
   )
   const detectedBeyond = resolveBeyondCategory(postTitle, postDescription)
   const draftSections =
-    role === "volunteer"
-      ? ["Clubs"]
-      : selectedFacultySections.length
-        ? selectedFacultySections
-        : inferPostSections(classificationText)
+    role === "student"
+      ? ["Sports"]
+      : role === "volunteer"
+        ? ["Clubs"]
+        : selectedFacultySections.length
+          ? selectedFacultySections
+          : inferPostSections(classificationText)
   const showBeyondCategory =
     role === "faculty" && draftSections.includes("Beyond Campus")
   const draftCategory = categoryOverride || detectedBeyond
@@ -1830,6 +1846,7 @@ export default function Dashboard({
   const publishPost = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     if (readingDate || savingPost) return
+    if (role === "student" && !canCreateSportsPost) return
     if (
       role === "volunteer" &&
       (!club || (existingPost && existingPost.club !== club))
@@ -1878,18 +1895,16 @@ export default function Dashboard({
     ["All", "home"],
     ["Official", "shield"],
     ["Clubs", "users"],
-    ["Sports", "calendar"],
     ["Beyond Campus", "globe"],
     ["Group Finder", "search"],
     ["Saved", "bookmark"],
     ["My Profile", "user"],
   ] as const
+  const primarySection = activeNav === "Sports" ? "Clubs" : activeNav
   const nav = sectionNav.filter(([item]) => {
-    const hiddenFromVolunteers =
-      item === "Official" || item === "Sports" || item === "Beyond Campus"
+    const hiddenFromVolunteers = item === "Official" || item === "Beyond Campus"
     return (
       !(role === "volunteer" && hiddenFromVolunteers) &&
-      (role === "student" || item !== "Sports") &&
       (role === "student" || item !== "Group Finder")
     )
   })
@@ -1917,7 +1932,7 @@ export default function Dashboard({
         "Explore student-led activities, societies, and cultural events.",
     },
     Sports: {
-      eyebrow: "Move, compete, belong",
+      eyebrow: "Clubs / Recreation",
       title: "Sports",
       description:
         "Follow campus games, tournaments, trials, and recreation activities.",
@@ -2028,6 +2043,8 @@ export default function Dashboard({
     !visibleSharedPosts.length
   const showEmptyCategory =
     selectedBeyond && !normalizedQuery && !visibleSharedPosts.length
+  const showEmptySports =
+    canCreateSportsPost && !normalizedQuery && !visibleSharedPosts.length
   const sectionPostCount = (section: string) =>
     sharedPosts.filter(
       (post) => !post.club?.trim() && post.sections.includes(section),
@@ -2045,7 +2062,11 @@ export default function Dashboard({
     unreadPosts.filter((post) =>
       post.club?.trim()
         ? section === "Clubs"
-        : section === "All" || post.sections.includes(section),
+        : section === "All" ||
+          post.sections.includes(section) ||
+          (role === "student" &&
+            section === "Clubs" &&
+            post.sections.includes("Sports")),
     ).length
   const openPost = (post: SharedPost) => {
     if (isAnnouncement(post) && !readIds.has(post.id)) markPostsRead([post.id])
@@ -2062,6 +2083,11 @@ export default function Dashboard({
   const featuredPost = selectedBeyond
     ? undefined
     : visibleSharedPosts.find(isAnnouncement)
+  const featuredBanner =
+    featuredPost?.id === dismissedNoticeId ? undefined : featuredPost
+  const feedPosts = featuredBanner
+    ? visibleSharedPosts.filter((post) => post.id !== featuredBanner.id)
+    : visibleSharedPosts
   const bookmarkFor = (post: SharedPost) => (
     <PostSaveButton
       saved={savedPostIds.includes(post.id)}
@@ -2168,11 +2194,15 @@ export default function Dashboard({
               <AppButton
                 key={item}
                 onClick={() => {
-                  navigateToSection(item)
+                  if (item === "Clubs" && activeNav === "Sports") {
+                    returnToPreviousSection()
+                  } else {
+                    navigateToSection(item)
+                  }
                   setMobileNav(false)
                 }}
                 className={`flex w-full items-center gap-3 rounded-xl px-4 py-3 text-sm font-semibold ${
-                  activeNav === item
+                  primarySection === item
                     ? "bg-brand-soft text-brand"
                     : "text-muted hover:bg-surface hover:text-ink"
                 }`}
@@ -2395,19 +2425,7 @@ export default function Dashboard({
           {((role === "volunteer" && Boolean(club)) ||
             (role === "faculty" && activeNav !== "Clubs")) && (
             <AppButton
-              onClick={() => {
-                setEditingPostId(null)
-                setPostTitle("")
-                setPostDescription("")
-                setPostEventDate("")
-                setAttachments([])
-                setPostSections(browsingBeyond ? ["Beyond Campus"] : [])
-                setCategoryOverride("")
-                setSelectedYears([])
-                setSelectedBranches([])
-                setSelectedClassSections([])
-                setModalOpen(true)
-              }}
+              onClick={openPostComposer}
               className="hidden items-center gap-2 rounded-xl bg-brand px-5 py-3 text-sm font-bold text-white shadow-sm hover:bg-brand-dark sm:flex"
             >
               <Icon name="plus" className="size-4" /> Create post
@@ -2455,14 +2473,23 @@ export default function Dashboard({
                   </p>
                 </div>
               </div>
-              <div className="flex items-center gap-2 text-sm font-medium text-muted">
-                <span className="size-2 rounded-full bg-emerald-500" /> Campus
-                is open · Normal operations
-              </div>
+              {canCreateSportsPost ? (
+                <AppButton
+                  onClick={openPostComposer}
+                  className="inline-flex min-h-11 shrink-0 items-center gap-2 self-start rounded-xl bg-brand px-5 py-3 text-sm font-bold text-white shadow-sm hover:bg-brand-dark focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand sm:self-end"
+                >
+                  <Icon name="plus" className="size-4" /> Create post
+                </AppButton>
+              ) : (
+                <div className="flex items-center gap-2 text-sm font-medium text-muted">
+                  <span className="size-2 rounded-full bg-emerald-500" />
+                  Campus is open · Normal operations
+                </div>
+              )}
             </section>
           )}
 
-          {featuredPost && dismissedNoticeId !== featuredPost.id && (
+          {featuredBanner && (
             <section className="relative mb-8 overflow-hidden rounded-3xl bg-strong px-6 py-7 text-white shadow-xl shadow-strong/10 md:px-9 md:py-8">
               <div className="absolute -right-12 -top-20 size-64 rounded-full border-[40px] border-white/5" />
               <div className="absolute bottom-0 right-1/4 size-24 rounded-full bg-brand/20 blur-2xl" />
@@ -2473,25 +2500,25 @@ export default function Dashboard({
                 <div className="min-w-0 max-w-3xl">
                   <div className="mb-3 flex flex-wrap items-center gap-2">
                     <span className="max-w-full rounded-full bg-indigo-700 px-3 py-1 text-xs font-bold uppercase tracking-wider [overflow-wrap:anywhere]">
-                      {featuredPost.sections.join(" · ") ||
-                        postOrganizer(featuredPost)}
+                      {featuredBanner.sections.join(" · ") ||
+                        postOrganizer(featuredBanner)}
                     </span>
                     <span className="text-sm text-slate-300">
                       Posted{" "}
                       {relativePostTime(
-                        featuredPost.updatedAt ?? featuredPost.createdAt,
+                        featuredBanner.updatedAt ?? featuredBanner.createdAt,
                       )}
                     </span>
-                    {unreadIds.has(featuredPost.id) && <UnreadPostBadge />}
+                    {unreadIds.has(featuredBanner.id) && <UnreadPostBadge />}
                   </div>
                   <h2 className="text-xl font-bold [overflow-wrap:anywhere] md:text-2xl">
-                    {featuredPost.title}
+                    {featuredBanner.title}
                   </h2>
                   <p className="mt-2 line-clamp-3 max-w-2xl whitespace-pre-wrap text-sm leading-relaxed text-slate-200 [overflow-wrap:anywhere]">
-                    {featuredPost.description}
+                    {featuredBanner.description}
                   </p>
                   <AppButton
-                    onClick={() => openPost(featuredPost)}
+                    onClick={() => openPost(featuredBanner)}
                     className="mt-3 flex min-h-11 items-center gap-2 rounded-lg text-sm font-bold text-indigo-200 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-200"
                   >
                     Read full post
@@ -2500,7 +2527,7 @@ export default function Dashboard({
                 </div>
                 <AppButton
                   label="Dismiss announcement"
-                  onClick={() => setDismissedNoticeId(featuredPost.id)}
+                  onClick={() => setDismissedNoticeId(featuredBanner.id)}
                   className="ml-auto grid size-11 shrink-0 place-items-center rounded-lg text-slate-300 hover:bg-white/10 hover:text-white focus-visible:outline-2 focus-visible:outline-indigo-200"
                 >
                   <Icon name="close" className="size-5" />
@@ -2509,7 +2536,7 @@ export default function Dashboard({
             </section>
           )}
 
-          {visibleSharedPosts.length > 0 && (
+          {feedPosts.length > 0 && (
             <section className="mb-8">
               <div className="mb-4 flex items-center justify-between gap-4">
                 <div>
@@ -2525,15 +2552,17 @@ export default function Dashboard({
                       ? "Opportunities shared by faculty."
                       : selectedClub
                         ? "Updates published specifically for this club."
-                        : "Updates published by faculty and club volunteers across CampusConnect."}
+                        : activeNav === "Sports"
+                          ? "Campus games, tournaments, trials, and student sports updates."
+                          : "Updates from across CampusConnect."}
                   </p>
                 </div>
                 <span className="shrink-0 rounded-full bg-brand-soft px-3 py-2 text-xs font-bold text-brand">
-                  {postCount(visibleSharedPosts.length)}
+                  {postCount(feedPosts.length)}
                 </span>
               </div>
               <div className="grid items-start gap-4 lg:grid-cols-2">
-                {visibleSharedPosts.map(renderPostCard)}
+                {feedPosts.map(renderPostCard)}
               </div>
             </section>
           )}
@@ -2541,6 +2570,12 @@ export default function Dashboard({
           {showEmptyCategory && (
             <p className="rounded-2xl border border-line bg-panel p-5 text-sm text-muted">
               There are no posts in this category yet.
+            </p>
+          )}
+
+          {showEmptySports && (
+            <p className="rounded-2xl border border-line bg-panel p-5 text-sm text-muted">
+              No Sports posts yet. Share the first update.
             </p>
           )}
 
@@ -2584,16 +2619,12 @@ export default function Dashboard({
                   [
                     "Clubs",
                     "users",
-                    postCount(sectionPostCount("Clubs")),
+                    postCount(
+                      sectionPostCount("Clubs") +
+                        (role === "student" ? sectionPostCount("Sports") : 0),
+                    ),
                     "Societies and student communities",
                     "bg-amber-50 text-amber-700",
-                  ],
-                  [
-                    "Sports",
-                    "calendar",
-                    postCount(sectionPostCount("Sports")),
-                    "Games, trials, and recreation",
-                    "bg-emerald-50 text-emerald-700",
                   ],
                   [
                     "Beyond Campus",
@@ -2626,12 +2657,9 @@ export default function Dashboard({
                 ]
                   .filter(([title]) => {
                     const hiddenFromVolunteers =
-                      title === "Official" ||
-                      title === "Sports" ||
-                      title === "Beyond Campus"
+                      title === "Official" || title === "Beyond Campus"
                     return (
                       !(role === "volunteer" && hiddenFromVolunteers) &&
-                      (role === "student" || title !== "Sports") &&
                       (role === "student" || title !== "Group Finder")
                     )
                   })
@@ -2682,6 +2710,29 @@ export default function Dashboard({
                 </p>
               </div>
               <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+                {role === "student" && (
+                  <AppButton
+                    onClick={() => navigateToSection("Sports")}
+                    className="group flex flex-col rounded-2xl border border-line bg-panel p-5 text-left shadow-sm hover:border-brand/30 hover:shadow-md focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand"
+                  >
+                    <div className="flex items-start justify-between gap-4">
+                      <div className="grid size-12 place-items-center rounded-xl bg-emerald-50 text-emerald-700">
+                        <Icon name="calendar" className="size-5" />
+                      </div>
+                      <UnreadPostBadge count={unreadBySection("Sports")} />
+                    </div>
+                    <h3 className="mt-5 text-base font-extrabold text-navy">
+                      Sports
+                    </h3>
+                    <p className="mt-2 flex-1 text-sm leading-relaxed text-muted">
+                      Games, trials, tournaments, and student sports updates.
+                    </p>
+                    <div className="mt-5 flex w-full items-center justify-between gap-2 border-t border-line pt-4 text-sm font-bold text-brand">
+                      {postCount(sectionPostCount("Sports"))}
+                      <Icon name="arrow" className="size-4" />
+                    </div>
+                  </AppButton>
+                )}
                 {campusClubs.map(
                   ([initials, name, description, category, color]) => (
                     <AppButton
@@ -4358,7 +4409,7 @@ export default function Dashboard({
         </div>
       )}
 
-      {role !== "student" && modalOpen && (
+      {postComposerOpen && (
         <div
           className="motion-overlay fixed inset-0 z-50 grid place-items-center bg-strong/60 p-5 backdrop-blur-sm"
           onClick={closePostModal}
@@ -4409,7 +4460,14 @@ export default function Dashboard({
                     className="w-full rounded-xl border border-line bg-surface px-4 py-3 text-sm outline-none transition placeholder:text-slate-400 focus:border-brand focus:bg-panel focus:ring-4 focus:ring-brand-soft"
                   />
                 </label>
-                {role === "volunteer" ? (
+                {role === "student" ? (
+                  <div>
+                    <p className="mb-2 text-sm font-bold text-ink">Section</p>
+                    <p className="rounded-xl border border-line bg-surface px-4 py-3 text-sm font-semibold text-ink">
+                      Sports
+                    </p>
+                  </div>
+                ) : role === "volunteer" ? (
                   <div>
                     <p className="mb-2 text-sm font-bold text-ink">
                       Assigned club
