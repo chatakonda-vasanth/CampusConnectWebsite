@@ -1,7 +1,8 @@
-import type { createClient } from "@supabase/supabase-js"
+import type { createClient, User } from "@supabase/supabase-js"
 import { Hono } from "hono"
 import { cors } from "hono/cors"
 import { logger } from "hono/logger"
+import { isBeyondCategory } from "./beyondCategory.ts"
 import { createDailyClient, type DailyRoom } from "./daily.ts"
 import {
   SecurityPolicyError,
@@ -94,6 +95,7 @@ type Profile = {
   name: string
   email: string
   identifier: string
+  club?: string | null
   rollNumber?: string
   section?: string
   year?: string
@@ -127,12 +129,8 @@ type Profile = {
 
 const errorResponse = (c: any, message: string, status = 400) =>
   c.json({ error: message }, status)
-const portalName = (role: PortalRole) =>
-  role === "faculty"
-    ? "Faculty Member"
-    : role === "volunteer"
-      ? "Club Volunteer"
-      : "Student"
+const isStaffRole = (role: unknown): role is "faculty" | "volunteer" =>
+  role === "faculty" || role === "volunteer"
 const postAttachmentPrefix = (profileId: string) =>
   `${profileId}/post-attachments/`
 
@@ -297,13 +295,66 @@ export function createApp({
     }),
   )
 
-  async function getAuthenticatedProfile(c: any): Promise<Profile | null> {
-    const token = c.req.header("Authorization")?.replace(/^Bearer\s+/i, "")
-    if (!token) return null
-    const { data, error } = await admin().auth.getUser(token)
-    if (isTransientAuthError(error)) throw error
-    if (error || !data.user) return null
-    return (await kv.get(`profile:${data.user.id}`)) as Profile | null
+  async function resolveProfile(
+    c: any,
+    user: User,
+    loginPortal?: PortalRole,
+  ): Promise<Profile | Response> {
+    const key = `profile:${user.id}`
+    const saved = (await kv.get(key)) as Profile | null
+    const metadata = user.app_metadata
+    const staffRole = metadata?.role
+    const denied = () =>
+      errorResponse(c, "This account cannot access the selected portal.", 403)
+
+    if (isStaffRole(staffRole)) {
+      if (
+        (saved && saved.role !== staffRole) ||
+        (loginPortal && loginPortal !== staffRole)
+      )
+        return denied()
+      if (!saved && !loginPortal) return errorResponse(c, "Unauthorized.", 401)
+
+      const name =
+        typeof metadata.name === "string" ? sanitizeText(metadata.name) : ""
+      if (!name || name.length > 100)
+        return errorResponse(
+          c,
+          "A staff name must be configured by an administrator.",
+          403,
+        )
+      const identifier =
+        (typeof metadata.identifier === "string" &&
+          sanitizeText(metadata.identifier)) || user.id
+      const club =
+        staffRole === "volunteer" &&
+        typeof metadata.club === "string" &&
+        allowedClubs.has(metadata.club)
+          ? metadata.club
+          : null
+      const profile: Profile = {
+        ...saved,
+        id: user.id,
+        role: staffRole,
+        name,
+        email: user.email ?? "",
+        identifier,
+        club,
+      }
+      if (
+        !saved ||
+        saved.name !== name ||
+        saved.identifier !== identifier ||
+        saved.club !== club ||
+        saved.email !== profile.email
+      ) {
+        await kv.set(key, profile)
+      }
+      return profile
+    }
+
+    if (isStaffRole(saved?.role) || isStaffRole(loginPortal)) return denied()
+    return saved ?? (loginPortal ? denied() : errorResponse(c, "Unauthorized.", 401))
   }
 
   function isTransientAuthError(error: { status?: number } | null) {
@@ -314,8 +365,13 @@ export function createApp({
     c: any,
     allowedRoles: PortalRole[],
   ): Promise<Profile | Response> {
-    const profile = await getAuthenticatedProfile(c)
-    if (!profile) return errorResponse(c, "Unauthorized.", 401)
+    const token = c.req.header("Authorization")?.replace(/^Bearer\s+/i, "")
+    if (!token) return errorResponse(c, "Unauthorized.", 401)
+    const { data, error } = await admin().auth.getUser(token)
+    if (isTransientAuthError(error)) throw error
+    if (error || !data.user) return errorResponse(c, "Unauthorized.", 401)
+    const profile = await resolveProfile(c, data.user)
+    if (profile instanceof Response) return profile
     if (!allowedRoles.includes(profile.role)) {
       return errorResponse(
         c,
@@ -683,27 +739,9 @@ export function createApp({
           403,
         )
       }
-      let profile = (await kv.get(`profile:${data.user.id}`)) as Profile | null
-      if (
-        !profile &&
-        role !== "student" &&
-        data.user.user_metadata?.role === role
-      ) {
-        profile = {
-          id: data.user.id,
-          role,
-          name: String(data.user.user_metadata.name ?? portalName(role)),
-          email,
-          identifier: String(
-            data.user.user_metadata.identifier ?? identifier,
-          ).toLowerCase(),
-        }
-        await kv.mset(
-          [`profile:${profile.id}`, `identity:${role}:${profile.identifier}`],
-          [profile, { userId: profile.id, email }],
-        )
-      }
-      if (!profile || profile.role !== role)
+      const profile = await resolveProfile(c, data.user, role)
+      if (profile instanceof Response) return profile
+      if (profile.role !== role)
         return errorResponse(
           c,
           "This account cannot access the selected portal.",
@@ -797,8 +835,8 @@ export function createApp({
           status,
         )
       }
-      const profile = (await kv.get(`profile:${data.user.id}`)) as Profile | null
-      if (!profile) return errorResponse(c, "Your session has expired.", 401)
+      const profile = await resolveProfile(c, data.user)
+      if (profile instanceof Response) return profile
       return c.json({
         accessToken: data.session.access_token,
         refreshToken: data.session.refresh_token,
@@ -1911,10 +1949,10 @@ export function createApp({
     const authorization = await requireRole(c, ["faculty", "volunteer"])
     if (authorization instanceof Response) return authorization
     const profile = authorization
-    if (profile.role === "student")
+    if (profile.role === "volunteer" && !profile.club)
       return errorResponse(
         c,
-        "You do not have permission to access this resource.",
+        "A valid club assignment is required to publish posts.",
         403,
       )
     let newAttachmentPaths: string[] = []
@@ -1941,10 +1979,21 @@ export function createApp({
         throw new ValidationError()
       }
       const existingPost = await kv.get(`post:${id}`)
+      const body = await c.req.json<Record<string, any>>()
+      if (
+        profile.role === "volunteer" &&
+        ((body.club != null && body.club !== profile.club) ||
+          (existingPost && existingPost.club !== profile.club))
+      ) {
+        return errorResponse(
+          c,
+          "You can only publish for your assigned club.",
+          403,
+        )
+      }
       const existingPaths = existingPost
         ? validatePostStoragePaths(existingPost, profile.id)
         : { attachmentPaths: [], heroPath: "" }
-      const body = await c.req.json<Record<string, any>>()
       const title = sanitizeText(body.title)
       const description = sanitizeText(body.description)
       assertSafeLinks(title)
@@ -1969,6 +2018,16 @@ export function createApp({
         allowedYears,
         allowedYears.size,
       )
+      const isBeyond = sections.includes("Beyond Campus")
+      const categoryInput =
+        body.beyondCategory === undefined
+          ? isBeyond
+            ? (existingPost?.beyondCategory ?? "")
+            : ""
+          : body.beyondCategory
+      if (categoryInput !== "" && (!isBeyond || !isBeyondCategory(categoryInput))) {
+        throw new ValidationError()
+      }
       const targetBranches = parseTargetArray(
         body.targetBranches,
         allowedBranches,
@@ -1980,12 +2039,8 @@ export function createApp({
         allowedClassSections.size,
       )
       const eventDate = parseIsoDate(body.eventDate)
-      const clubText = body.club == null ? "" : sanitizeText(body.club)
-      const club = clubText || null
-      if (
-        club !== null &&
-        (profile.role !== "volunteer" || !allowedClubs.has(club))
-      ) {
+      const club = profile.role === "volunteer" ? profile.club : null
+      if (profile.role !== "volunteer" && sanitizeText(body.club)) {
         throw new ValidationError()
       }
 
@@ -2042,6 +2097,7 @@ export function createApp({
         description,
         sections,
         authorId: profile.id,
+        beyondCategory: categoryInput,
         authorName,
         authorRole: profile.role,
         attachmentCount: attachmentPaths.length,
@@ -2091,6 +2147,15 @@ export function createApp({
     const id = c.req.param("id")
     const post = await kv.get(`post:${id}`)
     if (!post) return errorResponse(c, "Post not found.", 404)
+    if (
+      profile.role === "volunteer" &&
+      (!profile.club || post.club !== profile.club)
+    )
+      return errorResponse(
+        c,
+        "You can only delete posts for your assigned club.",
+        403,
+      )
     try {
       requirePostOwner(post, profile.id)
     } catch {

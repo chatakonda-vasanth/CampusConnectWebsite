@@ -9,6 +9,7 @@ export type UserProfile = {
   name: string
   email: string
   identifier: string
+  club?: string | null
   rollNumber?: string
   section?: string
   year?: string

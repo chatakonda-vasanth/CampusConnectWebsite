@@ -554,6 +554,7 @@ export type SharedPost = {
   heroImage: string
   links: string[]
   club: string
+  beyondCategory?: import("../supabase/functions/server/beyondCategory").BeyondCategory | ""
   authorId?: string
   authorName?: string
   createdAt?: string

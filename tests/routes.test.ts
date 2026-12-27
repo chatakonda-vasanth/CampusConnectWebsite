@@ -28,6 +28,14 @@ type SavedPostRow = {
   post_key: string
 }
 
+type FixtureAuthUser = {
+  id: string
+  email: string
+  email_confirmed_at: string
+  app_metadata: Record<string, unknown>
+  user_metadata?: Record<string, unknown>
+}
+
 function fixture(enableDaily = false) {
   const rows = new Map<string, unknown>()
   const savedPostRows: SavedPostRow[] = []
@@ -78,9 +86,25 @@ function fixture(enableDaily = false) {
     { id: "observer", role: "observer", name: "Observer" },
   ]
   const tokens = new Map<string, string>()
+  const authUsers = new Map<string, FixtureAuthUser>()
   for (const profile of profiles) {
     rows.set(`profile:${profile.id}`, profile)
     tokens.set(`test-token:${profile.id}`, profile.id)
+    const app_metadata =
+      profile.role === "faculty" || profile.role === "volunteer"
+        ? {
+            role: profile.role,
+            name: profile.name,
+            identifier: profile.id,
+            club: profile.role === "volunteer" ? "English Club" : undefined,
+          }
+        : {}
+    authUsers.set(profile.id, {
+      id: profile.id,
+      email: `${profile.id}@campusconnect.local`,
+      email_confirmed_at: "2025-01-01T00:00:00Z",
+      app_metadata,
+    })
   }
 
   const signed: string[] = []
@@ -113,8 +137,9 @@ function fixture(enableDaily = false) {
     auth: {
       async getUser(token: string) {
         const id = tokens.get(token)
-        return id
-          ? { data: { user: { id } }, error: null }
+        const user = id && authUsers.get(id)
+        return user
+          ? { data: { user }, error: null }
           : { data: { user: null }, error: { status: 401 } }
       },
       admin: {
@@ -265,13 +290,26 @@ function fixture(enableDaily = false) {
     channel: () => ({ send: async () => "ok" }),
     removeChannel: async () => "ok",
   }
+  const publicClient = {
+    auth: {
+      async signInWithPassword({ email }: { email: string }) {
+        const user = [...authUsers.values()].find((row) => row.email === email)
+        const session = user
+          ? {
+              access_token: `test-token:${user.id}`,
+              refresh_token: `refresh:${user.id}`,
+            }
+          : null
+        return { data: { user, session }, error: null }
+      },
+    },
+  }
   const app = createApp({
     kv,
     // Only the SDK methods reached by these requests are faked.
     admin: () => admin as unknown as ReturnType<AppDependencies["admin"]>,
-    publicClient: () => {
-      throw new Error("Unexpected public Supabase client call")
-    },
+    publicClient: () =>
+      publicClient as unknown as ReturnType<AppDependencies["publicClient"]>,
     env: {
       get(name) {
         if (name === "ALLOWED_ORIGINS") return allowedOrigin
@@ -327,6 +365,7 @@ function fixture(enableDaily = false) {
 
   return {
     app,
+    authUsers,
     kv,
     request,
     seedPost,
@@ -770,6 +809,151 @@ test("volunteers can publish to Clubs but not other sections", async () => {
   assert.equal(clubPost.status, 200)
 })
 
+test("staff portals reject self-selected metadata and stale staff roles", async () => {
+  for (const role of ["faculty", "volunteer"] as const) {
+    const { authUsers, kv, request } = fixture()
+    const user = authUsers.get(role)!
+    const login = { identifier: role, role, password: "test-password" }
+    const saved = await kv.get(`profile:${role}`)
+    user.user_metadata = { ...user.app_metadata }
+    user.app_metadata = {}
+    await kv.del(`profile:${role}`)
+    assert.equal(
+      (await request("POST", "/auth/login", undefined, login)).status,
+      403,
+    )
+    assert.equal(await kv.get(`profile:${role}`), undefined)
+
+    await kv.set(`profile:${role}`, saved)
+    assert.equal(
+      (await request("POST", "/auth/login", undefined, login)).status,
+      403,
+    )
+    assert.equal((await request("GET", "/auth/me", role)).status, 403)
+    user.app_metadata = { role: role === "faculty" ? "volunteer" : "faculty" }
+    assert.equal((await request("GET", "/posts", role)).status, 403)
+  }
+})
+
+test("staff name and identifier come from app metadata, never profile edits", async () => {
+  for (const role of ["faculty", "volunteer"] as const) {
+    const { authUsers, kv, request } = fixture()
+    const user = authUsers.get(role)!
+    const profileKey = `profile:${role}`
+    const allowedClub = role === "volunteer" ? "English Club" : null
+    user.user_metadata = {
+      name: "User name",
+      club: "IEEE Club",
+      identifier: "user-id",
+    }
+    user.app_metadata.name = "Staff directory name"
+    user.app_metadata.identifier = "directory-id"
+    await kv.del(profileKey)
+    const login = await request("POST", "/auth/login", undefined, {
+      identifier: role,
+      role,
+      password: "test-password",
+      name: "Body name",
+      club: "Coders Club",
+    })
+    assert.equal(login.status, 200)
+    const { profile } = await login.json()
+    assert.equal(profile.name, "Staff directory name")
+    assert.equal(profile.identifier, "directory-id")
+    assert.equal(profile.club, allowedClub)
+    user.app_metadata.name = "Updated directory name"
+    const relogin = await request("POST", "/auth/login", undefined, {
+      identifier: role,
+      role,
+      password: "test-password",
+    })
+    assert.equal(relogin.status, 200)
+    assert.equal((await relogin.json()).profile.name, "Updated directory name")
+
+    user.app_metadata.name = "Latest directory name"
+    const edit = await request("PUT", "/auth/profile", role, {
+      name: "Edited name",
+      club: "Coders Club",
+    })
+    assert.equal(edit.status, 403)
+    const me = await request("GET", "/auth/me", role)
+    assert.equal((await me.json()).profile.name, "Latest directory name")
+    assert.equal((await kv.get(profileKey)).club, allowedClub)
+    assert.equal((await kv.get(profileKey)).name, "Latest directory name")
+    const post = await request("PUT", `/posts/${postId}`, role, {
+      ...samplePost,
+      sections: [role === "faculty" ? "Official" : "Clubs"],
+      authorName: "Body author",
+    })
+    assert.equal(post.status, 200)
+    assert.equal(
+      (await kv.get(`post:${postId}`)).authorName,
+      "Latest directory name",
+    )
+  }
+})
+
+test("volunteer writes use the current assigned club and require post ownership", async () => {
+  const { authUsers, kv, request, seedPost } = fixture()
+  const path = `/posts/${postId}`
+  const body = { ...samplePost, title: "IEEE Club event", sections: ["Clubs"] }
+  const write = (fields = {}) =>
+    request("PUT", path, "volunteer", { ...body, ...fields })
+  assert.equal((await write({ club: "IEEE Club" })).status, 403)
+  assert.equal((await write()).status, 200)
+  assert.equal((await kv.get(`post:${postId}`)).club, "English Club")
+  assert.equal((await write({ club: "IEEE Club" })).status, 403)
+  assert.equal((await write({ title: "Updated club event" })).status, 200)
+  assert.equal((await kv.get(`post:${postId}`)).club, "English Club")
+  assert.equal((await request("DELETE", path, "volunteer")).status, 200)
+
+  await seedPost(postId, "another-volunteer", { ...body, club: "English Club" })
+  assert.equal((await write()).status, 403)
+  assert.equal((await request("DELETE", path, "volunteer")).status, 403)
+
+  await seedPost(postId, "volunteer", { ...body, club: "English Club" })
+  const user = authUsers.get("volunteer")!
+  user.app_metadata.club = "IEEE Club"
+  assert.equal((await write()).status, 403)
+  assert.equal((await request("DELETE", path, "volunteer")).status, 403)
+  assert.equal((await kv.get("profile:volunteer")).club, "IEEE Club")
+  assert.equal((await kv.get(`post:${postId}`)).club, "English Club")
+
+  for (const club of [undefined, "Unlisted Club"]) {
+    user.app_metadata.club = club
+    assert.equal((await write()).status, 403)
+    assert.equal((await request("DELETE", path, "volunteer")).status, 403)
+    assert.equal(
+      (await request("PUT", `/posts/${otherId}`, "volunteer", body)).status,
+      403,
+    )
+    assert.equal((await kv.get("profile:volunteer")).club, null)
+  }
+})
+
+test("student club preferences never grant posting permission", async () => {
+  const { kv, request, seedPost, student } = fixture()
+  const body = { ...samplePost, sections: ["Clubs"], club: "English Club" }
+  await kv.set("profile:student", {
+    ...student,
+    clubs: ["English Club"],
+    volunteerClubs: ["English Club"],
+  })
+  await seedPost(postId, "student", body)
+  assert.equal(
+    (await request("PUT", `/posts/${otherId}`, "student", body)).status,
+    403,
+  )
+  assert.equal(
+    (await request("PUT", `/posts/${postId}`, "student", body)).status,
+    403,
+  )
+  assert.equal(
+    (await request("DELETE", `/posts/${postId}`, "student")).status,
+    403,
+  )
+})
+
 test("faculty can publish in Official and Beyond Campus only", async () => {
   const { request, kv } = fixture()
   const path = `/posts/${postId}`
@@ -799,6 +983,36 @@ test("faculty can publish in Official and Beyond Campus only", async () => {
   })
   assert.equal(rejectedEdit.status, 400)
   assert.deepEqual((await kv.get(`post:${postId}`)).sections, sections)
+})
+
+test("validates and preserves Beyond Campus categories", async () => {
+  const { request } = fixture()
+  const path = `/posts/${postId}`
+  const post = { ...samplePost, sections: ["Beyond Campus"] }
+  for (const body of [
+    { ...post, beyondCategory: "Other" },
+    { ...post, beyondCategory: null },
+    { ...samplePost, beyondCategory: "Workshops" },
+  ]) {
+    assert.equal((await request("PUT", path, "faculty", body)).status, 400)
+  }
+  const created = await request("PUT", path, "faculty", {
+    ...post,
+    beyondCategory: "Workshops",
+  })
+  assert.equal(created.status, 200)
+  const updated = await request("PUT", path, "faculty", {
+    ...post,
+    title: "Internship",
+  })
+  assert.equal(updated.status, 200)
+  assert.equal((await updated.json()).post.beyondCategory, "Workshops")
+  const cleared = await request("PUT", path, "faculty", {
+    ...post,
+    beyondCategory: "",
+  })
+  assert.equal(cleared.status, 200)
+  assert.equal((await cleared.json()).post.beyondCategory, "")
 })
 
 test("student profile edits preserve protected fields", async () => {
