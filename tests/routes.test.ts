@@ -102,7 +102,7 @@ function fixture(enableDaily = false) {
         : {}
     authUsers.set(profile.id, {
       id: profile.id,
-      email: `${profile.id}@campusconnect.local`,
+      email: `${profile.id}@vidyamilan.local`,
       email_confirmed_at: "2025-01-01T00:00:00Z",
       app_metadata,
     })
@@ -840,7 +840,7 @@ test("sign-in limits each account and IP pair to ten attempts", async () => {
     const response = await signInFrom(app, "faculty", ip)
     assert.equal(response.status, 200)
   }
-  const blocked = await signInFrom(app, " FACULTY@campusconnect.local ", ip)
+  const blocked = await signInFrom(app, " FACULTY@vidyamilan.local ", ip)
   assert.equal(blocked.status, 429)
   assert.deepEqual(await blocked.json(), {
     error: "Too many sign-in attempts. Please try again later.",

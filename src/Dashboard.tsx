@@ -2175,9 +2175,7 @@ export default function Dashboard({
                 <p className="text-lg font-extrabold tracking-tight text-navy">
                   Vidya <span className="text-brand">Milan</span>
                 </p>
-                <p className="text-xs font-medium text-muted">
-                  Northwood University
-                </p>
+                <p className="text-xs font-medium text-muted">GPREC</p>
               </div>
             </div>
             <AppButton
@@ -3415,7 +3413,7 @@ export default function Dashboard({
                         {role === "student"
                           ? `${profile.rollNumber ?? "Student"} · ${profile.branch ?? ""} · ${profile.year ?? ""} · Section ${profile.section ?? "—"}`
                           : role === "faculty"
-                            ? "Northwood University Faculty"
+                            ? "GPREC Faculty"
                             : (profile.club ?? "No club assigned")}
                       </p>
                     </div>
@@ -3520,7 +3518,7 @@ export default function Dashboard({
                     </h3>
                     <p className="mt-5 whitespace-pre-line text-sm leading-relaxed text-muted">
                       {profile.bio ||
-                        "Add a short bio to introduce your interests, goals, and what you are exploring at Northwood University."}
+                        "Add a short bio to introduce your interests, goals, and what you are exploring at GPREC."}
                     </p>
                     <AppButton
                       onClick={() => openProfileEditor("Overview")}

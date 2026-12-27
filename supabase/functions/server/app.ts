@@ -728,7 +728,7 @@ export function createApp({
           identity?.email ??
           (identifier.includes("@")
             ? identifier
-            : `${identifier}@campusconnect.local`)
+            : `${identifier}@vidyamilan.local`)
       }
       if (
         !(await enforceRateLimit(

@@ -866,7 +866,7 @@ function AuthPortal({
             <p className="text-xl font-extrabold tracking-tight">
               Vidya <span className="text-brand-light">Milan</span>
             </p>
-            <p className="text-xs text-white/50">Northwood University</p>
+            <p className="text-xs text-white/50">GPREC</p>
           </div>
         </div>
         <div className="relative my-auto max-w-xl">
