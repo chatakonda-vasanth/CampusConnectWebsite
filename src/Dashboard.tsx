@@ -1415,21 +1415,19 @@ export default function Dashboard({
                 label="Hackathons"
                 value={hackathons}
                 onChange={setHackathons}
-                placeholder={
-                  "Northwood HackFest finalist\nCampus Code Sprint winner"
-                }
+                placeholder="Enter your hackathon achievements, one per line"
               />
               <ProfileListEditor
                 label="Certifications"
                 value={certifications}
                 onChange={setCertifications}
-                placeholder={"AWS Cloud Foundations\nGoogle UX Design"}
+                placeholder="Enter your certifications, one per line"
               />
               <ProfileListEditor
                 label="Awards"
                 value={awards}
                 onChange={setAwards}
-                placeholder={"Dean's List 2026\nBest Club Volunteer"}
+                placeholder="Enter your awards, one per line"
               />
             </>
           )}
@@ -2173,7 +2171,7 @@ export default function Dashboard({
               </div>
               <div>
                 <p className="text-lg font-extrabold tracking-tight text-navy">
-                  Vidya <span className="text-brand">Milan</span>
+                  VIDYA <span className="text-brand">MILAN</span>
                 </p>
                 <p className="text-xs font-medium text-muted">GPREC</p>
               </div>

@@ -864,7 +864,7 @@ function AuthPortal({
           </div>
           <div>
             <p className="text-xl font-extrabold tracking-tight">
-              Vidya <span className="text-brand-light">Milan</span>
+              VIDYA <span className="text-brand-light">MILAN</span>
             </p>
             <p className="text-xs text-white/50">GPREC</p>
           </div>
@@ -883,15 +883,10 @@ function AuthPortal({
             opportunities and keep campus life moving.
           </p>
           <div className="mt-12 grid grid-cols-3 gap-4 border-t border-white/10 pt-8">
-            {[
-              ["45+", "Active clubs"],
-              ["120+", "Monthly events"],
-              ["8,000+", "Campus members"],
-            ].map(([value, label]) => (
-              <div key={label}>
-                <p className="text-xl font-extrabold text-white">{value}</p>
-                <p className="mt-1 text-xs text-white/45">{label}</p>
-              </div>
+            {["Club events", "Faculty updates", "Team chat"].map((label) => (
+              <p key={label} className="text-xl font-extrabold text-white">
+                {label}
+              </p>
             ))}
           </div>
         </div>
@@ -907,7 +902,7 @@ function AuthPortal({
               <Icon name="graduation" />
             </div>
             <p className="text-lg font-extrabold text-navy">
-              Vidya <span className="text-brand">Milan</span>
+              VIDYA <span className="text-brand">MILAN</span>
             </p>
           </div>
 
