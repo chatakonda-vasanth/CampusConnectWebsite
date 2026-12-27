@@ -864,7 +864,7 @@ function AuthPortal({
           </div>
           <div>
             <p className="text-xl font-extrabold tracking-tight">
-              Campus<span className="text-brand-light">Connect</span>
+              Vidya <span className="text-brand-light">Milan</span>
             </p>
             <p className="text-xs text-white/50">Northwood University</p>
           </div>
@@ -907,13 +907,13 @@ function AuthPortal({
               <Icon name="graduation" />
             </div>
             <p className="text-lg font-extrabold text-navy">
-              Campus<span className="text-brand">Connect</span>
+              Vidya <span className="text-brand">Milan</span>
             </p>
           </div>
 
           <div>
             <p className="text-sm font-bold text-brand">
-              Welcome to your campus
+              Welcome to Vidya Milan
             </p>
             <h2 className="mt-2 text-3xl font-extrabold tracking-tight text-navy sm:text-4xl">
               Choose your portal
@@ -966,7 +966,7 @@ function AuthPortal({
                   {recoveryToken
                     ? "Create a new password"
                     : role === "student" && studentMode === "register"
-                      ? "Create student account"
+                      ? "Create a Vidya Milan student account"
                       : `${portalDetails[role].title} sign in`}
                 </h3>
                 <p className="mt-1 text-xs text-muted">
@@ -1338,7 +1338,7 @@ function AuthPortal({
                     ? "Please wait..."
                     : role === "student" && studentMode === "register"
                       ? "Register student account"
-                      : "Sign in to portal"}
+                      : "Sign in to Vidya Milan"}
                   <Icon name="arrow" className="size-4" />
                 </AppButton>
               </form>
@@ -1348,7 +1348,7 @@ function AuthPortal({
               <div className="mt-6 border-t border-line pt-5 text-center">
                 <p className="text-xs text-muted">
                   {studentMode === "login"
-                    ? "New to CampusConnect?"
+                    ? "New to Vidya Milan?"
                     : "Already registered?"}{" "}
                   <AppButton
                     onClick={() =>
@@ -1416,7 +1416,7 @@ export default function App() {
     } catch {
       if (isCurrent()) {
         setSessionRestoreError(
-          "CampusConnect could not reach the server. Your session is still saved. Check your connection and try again.",
+          "Vidya Milan could not reach the server. Your session is still saved. Check your connection and try again.",
         )
       }
     } finally {

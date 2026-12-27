@@ -1244,6 +1244,16 @@ test("profile lookup redacts private fields and enforces privacy", async () => {
   assert.equal((await own.json()).profile.rollNumber, academicFields.rollNumber)
 })
 
+test("health reports the Vidya Milan API service name", async () => {
+  const { request } = fixture()
+  const response = await request("GET", "/health")
+  assert.equal(response.status, 200)
+  assert.deepEqual(await response.json(), {
+    status: "ok",
+    service: "Vidya Milan API",
+  })
+})
+
 test("CORS omits the allow-origin header for unlisted origins", async () => {
   const { request } = fixture()
   const unknownOrigin = "https://other.example"

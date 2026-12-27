@@ -2173,7 +2173,7 @@ export default function Dashboard({
               </div>
               <div>
                 <p className="text-lg font-extrabold tracking-tight text-navy">
-                  Campus<span className="text-brand">Connect</span>
+                  Vidya <span className="text-brand">Milan</span>
                 </p>
                 <p className="text-xs font-medium text-muted">
                   Northwood University
@@ -2554,7 +2554,7 @@ export default function Dashboard({
                         ? "Updates published specifically for this club."
                         : activeNav === "Sports"
                           ? "Campus games, tournaments, trials, and student sports updates."
-                          : "Updates from across CampusConnect."}
+                          : "Updates from across Vidya Milan."}
                   </p>
                 </div>
                 <span className="shrink-0 rounded-full bg-brand-soft px-3 py-2 text-xs font-bold text-brand">
@@ -4141,7 +4141,7 @@ export default function Dashboard({
                             My Posts
                           </h2>
                           <p className="mt-1 text-sm text-muted">
-                            Posts you’ve published on CampusConnect.
+                            Posts you’ve published on Vidya Milan.
                           </p>
                         </div>
                         <span className="shrink-0 rounded-full bg-brand-soft px-3 py-1.5 text-xs font-bold text-brand">
@@ -4204,7 +4204,7 @@ export default function Dashboard({
               <div className="flex flex-col justify-between gap-4 rounded-2xl border border-rose-100 bg-rose-50 p-4 sm:flex-row sm:items-center">
                 <div>
                   <p className="text-sm font-extrabold text-navy">
-                    Sign out of CampusConnect
+                    Sign out of Vidya Milan
                   </p>
                   <p className="mt-1 text-xs text-muted">
                     You’ll need to enter your portal credentials to return.
@@ -4235,7 +4235,7 @@ export default function Dashboard({
             <p className="text-sm font-extrabold text-navy">{publishedPost}</p>
             <p className="mt-0.5 text-xs text-muted">
               {publishedPost.includes("Profile")
-                ? "Your updated details are now visible across CampusConnect."
+                ? "Your updated details are now visible across Vidya Milan."
                 : publishedPost.includes("saved")
                   ? "Find it anytime in the Saved section."
                   : "Your campus audience can now view it."}

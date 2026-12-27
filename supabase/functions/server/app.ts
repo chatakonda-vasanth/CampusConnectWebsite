@@ -41,7 +41,7 @@ export type AppDependencies = {
 
 const route = "/make-server-706caf0e"
 const attachmentBucket = "make-706caf0e-attachments"
-const serviceName = "CampusConnect API"
+const serviceName = "Vidya Milan API"
 const groupFinderParents = new Set([
   "Ideate Group",
   "Hackathon Group",
