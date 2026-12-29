@@ -219,6 +219,9 @@ function fixture(enableDaily = false) {
       return { data: message, error: null }
     },
     from(table: string) {
+      if (table === "students") {
+        return { insert: async () => ({ error: null }) }
+      }
       if (table === "campusconnect_saved_posts") {
         const filters: [keyof SavedPostRow, string][] = []
         const matches = (row: SavedPostRow) =>
@@ -300,6 +303,9 @@ function fixture(enableDaily = false) {
   }
   const publicClient = {
     auth: {
+      async signUp({ email }: { email: string }) {
+        return { data: { user: { id: "new-student", email } }, error: null }
+      },
       async signInWithPassword({ email }: { email: string }) {
         const user = [...authUsers.values()].find((row) => row.email === email)
         const session = user
@@ -384,6 +390,112 @@ function fixture(enableDaily = false) {
     dailyRequests,
   }
 }
+
+const registrationInput = {
+  name: "New Student",
+  rollNumber: "NU24CS1043",
+  section: "A",
+  year: "2nd year",
+  branch: "CSE",
+  email: "new-student@example.test",
+  password: "test-password",
+}
+
+test("JSON write routes reject unknown and oversized fields", async () => {
+  const { request, kv, updates } = fixture()
+  const cases = [
+    {
+      method: "POST",
+      path: "/auth/register",
+      input: registrationInput,
+      oversized: { password: "x".repeat(1025) },
+      wrongType: { email: ["new-student@example.test"] },
+      error: "Registration data is invalid.",
+    },
+    {
+      method: "POST",
+      path: "/auth/login",
+      input: {
+        role: "faculty",
+        identifier: "faculty",
+        password: "test-password",
+      },
+      oversized: { identifier: "x".repeat(255) },
+      wrongType: { password: 12345678 },
+      error: "Enter your account ID and password.",
+    },
+    {
+      method: "PUT",
+      path: "/auth/profile",
+      user: "student",
+      input: {
+        name: "Edited Student",
+        profileVisibility: "campus",
+        profileNotifications: true,
+      },
+      oversized: { awards: ["x".repeat(161)] },
+      wrongType: { profileNotifications: "true" },
+      error: "Profile data is invalid.",
+    },
+    {
+      method: "PUT",
+      path: `/posts/${postId}`,
+      user: "faculty",
+      input: samplePost,
+      oversized: { description: "x".repeat(10_001) },
+      wrongType: { sections: "Official" },
+      error: "Post data is invalid.",
+    },
+  ]
+  for (const item of cases) {
+    const { method, path, user, input, oversized, wrongType, error } = item
+    for (const patch of [{ unexpected: true }, oversized, wrongType]) {
+      const response = await request(method, path, user, { ...input, ...patch })
+      assert.equal(response.status, 400, path)
+      assert.deepEqual(await response.json(), { error }, path)
+    }
+  }
+  assert.equal(await kv.get("profile:new-student"), undefined)
+  assert.equal(await kv.get(`post:${postId}`), undefined)
+  assert.equal(updates.length, 0)
+})
+
+test("registration preserves valid requests and the password minimum message", async () => {
+  const { request, kv } = fixture()
+  const shortPassword = await request("POST", "/auth/register", undefined, {
+    ...registrationInput,
+    password: "short",
+  })
+  assert.equal(shortPassword.status, 400)
+  assert.deepEqual(await shortPassword.json(), {
+    error: "Password must contain at least 8 characters.",
+  })
+  const valid = await request(
+    "POST",
+    "/auth/register",
+    undefined,
+    registrationInput,
+  )
+  assert.equal(valid.status, 201)
+  const saved = await kv.get("profile:new-student")
+  assert.equal(saved.email, registrationInput.email)
+  assert.equal(saved.role, "student")
+})
+
+test("malformed JSON and oversized JSON bodies return a validation error", async () => {
+  const { app } = fixture()
+  for (const body of ["{", " ".repeat(512 * 1024) + "{}"]) {
+    const response = await app.request(`${route}/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body,
+    })
+    assert.equal(response.status, 400)
+    assert.deepEqual(await response.json(), {
+      error: "Enter your account ID and password.",
+    })
+  }
+})
 
 const protectedRoutes = [
   ["POST", "/auth/reset-password", "observer", { password: "test-password" }],
@@ -905,13 +1017,19 @@ test("staff name and identifier come from app metadata, never profile edits", as
     user.app_metadata.name = "Staff directory name"
     user.app_metadata.identifier = "directory-id"
     await kv.del(profileKey)
-    const login = await request("POST", "/auth/login", undefined, {
+    const credentials = {
       identifier: role,
       role,
       password: "test-password",
+    }
+    const extraFields = await request("POST", "/auth/login", undefined, {
+      ...credentials,
       name: "Body name",
       club: "Coders Club",
     })
+    assert.equal(extraFields.status, 400)
+    assert.equal(await kv.get(profileKey), undefined)
+    const login = await request("POST", "/auth/login", undefined, credentials)
     assert.equal(login.status, 200)
     const { profile } = await login.json()
     assert.equal(profile.name, "Staff directory name")

@@ -4199,16 +4199,16 @@ export default function Dashboard({
 
               <div className="flex flex-col justify-between gap-4 rounded-2xl border border-rose-100 bg-rose-50 p-4 sm:flex-row sm:items-center">
                 <div>
-                  <p className="text-sm font-extrabold text-navy">
+                  <p className="text-sm font-extrabold text-slate-900">
                     Sign out of Vidya Milan
                   </p>
-                  <p className="mt-1 text-xs text-muted">
+                  <p className="mt-1 text-sm text-slate-700">
                     You’ll need to enter your portal credentials to return.
                   </p>
                 </div>
                 <AppButton
                   onClick={onLogout}
-                  className="inline-flex shrink-0 items-center justify-center gap-2 rounded-xl bg-panel px-5 py-3 text-xs font-bold text-rose-600 shadow-sm hover:bg-rose-600 hover:text-white"
+                  className="inline-flex min-h-11 shrink-0 items-center justify-center gap-2 rounded-xl bg-white px-5 py-3 text-sm font-bold text-rose-700 shadow-sm hover:bg-rose-700 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-rose-700"
                 >
                   Sign out <Icon name="arrow" className="size-4" />
                 </AppButton>

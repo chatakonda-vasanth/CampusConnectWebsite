@@ -5,6 +5,14 @@ import { logger } from "hono/logger"
 import { isBeyondCategory } from "./beyondCategory.ts"
 import { createDailyClient, type DailyRoom } from "./daily.ts"
 import {
+  loginRequest,
+  postRequest,
+  profileRequest,
+  registerRequest,
+  sanitizeText,
+  validateJson,
+} from "./requestSchemas.ts"
+import {
   SecurityPolicyError,
   canPublishPostSections,
   canRemoveLegacyPostAttachment,
@@ -137,16 +145,6 @@ const postAttachmentPrefix = (profileId: string) =>
 
 class InvalidPostStoragePathError extends Error {}
 class ValidationError extends Error {}
-
-function sanitizeText(value: unknown) {
-  return String(value ?? "")
-    .normalize("NFKC")
-    .replace(
-      /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u202A-\u202E\u2066-\u2069]/g,
-      "",
-    )
-    .trim()
-}
 
 function assertSafeLinks(text: string) {
   try {
@@ -587,7 +585,8 @@ export function createApp({
 
   app.post(`${route}/auth/register`, async (c) => {
     try {
-      const body = await c.req.json<Record<string, any>>()
+      const body = await validateJson(c.req.raw, registerRequest)
+      if (!body) throw new ValidationError()
       const name = sanitizeText(body.name)
       const rollNumber = sanitizeText(body.rollNumber).toUpperCase()
       const section = sanitizeText(body.section).toUpperCase()
@@ -692,19 +691,12 @@ export function createApp({
 
   app.post(`${route}/auth/login`, async (c) => {
     try {
-      const body = await c.req.json<Record<string, any>>()
-      const role = body.role as PortalRole
-      const identifier = String(body.identifier ?? "")
-        .trim()
-        .toLowerCase()
-      const password = String(body.password ?? "")
-      if (
-        !["student", "faculty", "volunteer"].includes(role) ||
-        !identifier ||
-        !password
-      ) {
+      const body = await validateJson(c.req.raw, loginRequest)
+      if (!body || !body.identifier || !body.password) {
         return errorResponse(c, "Enter your account ID and password.")
       }
+      const { role, password } = body
+      const identifier = body.identifier.toLowerCase()
       const loginWindowMs = 15 * 60 * 1000
       const tooManyAttempts = () =>
         errorResponse(
@@ -874,21 +866,15 @@ export function createApp({
       const authorization = await requireRole(c, ["student"])
       if (authorization instanceof Response) return authorization
       const profile = authorization
-      const body = await c.req.json<Record<string, any>>()
+      const body = await validateJson(c.req.raw, profileRequest)
+      if (!body) throw new ValidationError()
       const name = sanitizeText(body.name)
       const bio = sanitizeText(body.bio)
       const mobile = sanitizeText(body.mobile)
       const personalEmail = sanitizeText(body.personalEmail).toLowerCase()
       const githubUrl = sanitizeText(body.githubUrl)
       const linkedinUrl = sanitizeText(body.linkedinUrl)
-      if (
-        !["campus", "private"].includes(body.profileVisibility) ||
-        typeof body.profileNotifications !== "boolean"
-      ) {
-        throw new ValidationError()
-      }
-      const profileVisibility = body.profileVisibility as "campus" | "private"
-      const profileNotifications = body.profileNotifications
+      const { profileVisibility, profileNotifications } = body
       if (!name || name.length > 100) {
         throw new ValidationError()
       }
@@ -2003,7 +1989,8 @@ export function createApp({
           403,
         )
       }
-      const body = await c.req.json<Record<string, any>>()
+      const body = await validateJson(c.req.raw, postRequest)
+      if (!body) throw new ValidationError()
       if (
         profile.role === "volunteer" &&
         ((body.club != null && body.club !== profile.club) ||
@@ -2022,21 +2009,7 @@ export function createApp({
       const description = sanitizeText(body.description)
       assertSafeLinks(title)
 
-      if (
-        !Array.isArray(body.sections) ||
-        body.sections.length === 0 ||
-        body.sections.length > 4
-      ) {
-        throw new ValidationError()
-      }
-      const sections: string[] = [
-        ...new Set<string>(
-          (body.sections as unknown[]).map((section: unknown) => {
-            if (typeof section !== "string") throw new ValidationError()
-            return sanitizeText(section)
-          }),
-        ),
-      ]
+      const sections = [...new Set(body.sections.map(sanitizeText))]
       if (
         profile.role === "student" &&
         (!canPublishPostSections("student", sections) || sanitizeText(body.club))
