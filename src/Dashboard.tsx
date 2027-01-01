@@ -1,4 +1,6 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from "react"
+import { useLocation, useNavigate } from "react-router"
+import { sectionPath, subsectionPath, type DashboardRoute } from "./routes"
 import {
   beyondCategories,
   resolveBeyondCategory,
@@ -254,7 +256,6 @@ type BookmarkProps = {
   onClick: () => void
 }
 
-type BeyondSelection = BeyondCategory | "Other"
 type CategoryOverride = BeyondCategory | ""
 
 function PostSaveButton({ saved, disabled, onClick }: BookmarkProps) {
@@ -915,6 +916,7 @@ function relativePostTime(timestamp?: string) {
 }
 
 export default function Dashboard({
+  route,
   role,
   profile,
   onLogout,
@@ -932,6 +934,7 @@ export default function Dashboard({
   postLoadError,
   onRetryPosts,
 }: {
+  route: DashboardRoute
   role: PortalRole
   profile: UserProfile
   onLogout: () => void
@@ -959,7 +962,14 @@ export default function Dashboard({
   postLoadError: string
   onRetryPosts: () => void
 }) {
-  const [activeNav, setActiveNav] = useState("All")
+  const navigate = useNavigate()
+  const location = useLocation()
+  const {
+    section: activeNav,
+    club: selectedClub,
+    beyond: selectedBeyond,
+  } = route
+  const selectedFinderGroup = route.group
   const [dismissedNoticeId, setDismissedNoticeId] = useState<string | null>(
     null,
   )
@@ -978,14 +988,6 @@ export default function Dashboard({
   const [publishedPost, setPublishedPost] = useState("")
   const [mobileNav, setMobileNav] = useState(false)
   const [query, setQuery] = useState("")
-  const [sectionHistory, setSectionHistory] = useState<string[]>([])
-  const [selectedClub, setSelectedClub] = useState<string | null>(null)
-  const [selectedBeyond, setSelectedBeyond] = useState<BeyondSelection | null>(
-    null,
-  )
-  const [selectedFinderGroup, setSelectedFinderGroup] = useState<string | null>(
-    null,
-  )
   const [finderSubgroups, setFinderSubgroups] = useState<FinderSubgroup[]>([])
   const [finderGroupLoading, setFinderGroupLoading] = useState(false)
   const [finderGroupError, setFinderGroupError] = useState("")
@@ -1487,31 +1489,41 @@ export default function Dashboard({
     )
   }
 
-  const navigateToSection = (nextSection: string) => {
-    setSelectedClub(null)
-    setSelectedBeyond(null)
-    setSelectedFinderGroup(null)
-    if (nextSection === activeNav) return
-    setSectionHistory((history) => [...history, activeNav])
-    setActiveNav(nextSection)
-  }
-
-  const openFinderGroup = async (groupName: string) => {
-    setSelectedFinderGroup(groupName)
-    setFinderGroupLoading(true)
-    setFinderGroupError("")
-    try {
-      setFinderSubgroups(await onGetFinderSubgroups(groupName))
-    } catch (error) {
-      setFinderGroupError(
-        error instanceof Error
-          ? error.message
-          : "Unable to load teams in this group.",
-      )
-    } finally {
-      setFinderGroupLoading(false)
+  const goToDashboardPath = (path: string) => {
+    if (path !== location.pathname) {
+      navigate(path, { state: { dashboardBack: true } })
     }
   }
+  const navigateToSection = (section: string) =>
+    goToDashboardPath(sectionPath(section))
+
+  useEffect(() => {
+    if (!selectedFinderGroup) return
+    let current = true
+    setFinderSubgroups([])
+    setFinderGroupLoading(true)
+    setFinderGroupError("")
+    onGetFinderSubgroups(selectedFinderGroup)
+      .then((groups) => {
+        if (current) setFinderSubgroups(groups)
+      })
+      .catch((error) => {
+        if (current)
+          setFinderGroupError(
+            error instanceof Error
+              ? error.message
+              : "Unable to load teams in this group.",
+          )
+      })
+      .finally(() => {
+        if (current) setFinderGroupLoading(false)
+      })
+    return () => {
+      current = false
+    }
+  }, [selectedFinderGroup, onGetFinderSubgroups])
+  const openFinderGroup = (groupName: string) =>
+    goToDashboardPath(subsectionPath("Group Finder", groupName))
 
   useEffect(() => {
     onGetGroupJoinRequests()
@@ -1732,20 +1744,8 @@ export default function Dashboard({
   }
 
   const returnToPreviousSection = () => {
-    if (selectedBeyond) {
-      setSelectedBeyond(null)
-      return
-    }
-    if (selectedClub) {
-      setSelectedClub(null)
-      return
-    }
-    setSectionHistory((history) => {
-      const previousSection = history.at(-1)
-      if (!previousSection) return history
-      setActiveNav(previousSection)
-      return history.slice(0, -1)
-    })
+    if (location.state?.dashboardBack) navigate(-1)
+    else if (route.parent) navigate(route.parent, { replace: true })
   }
 
   const closePostModal = () => {
@@ -1976,8 +1976,7 @@ export default function Dashboard({
   const normalizedQuery = query.trim().toLocaleLowerCase()
   const browsingBeyond = activeNav === "Beyond Campus"
   const showBeyondCategories = browsingBeyond && !selectedBeyond
-  const hasSectionBack =
-    selectedClub || selectedBeyond || sectionHistory.length > 0
+  const hasSectionBack = Boolean(route.parent || location.state?.dashboardBack)
   const showingProfilePosts = activeNav === "My Profile" && role !== "student"
   const postsById = new Map(sharedPosts.map((post) => [post.id, post]))
   const openedPost = selectedSharedPost
@@ -2190,11 +2189,7 @@ export default function Dashboard({
               <AppButton
                 key={item}
                 onClick={() => {
-                  if (item === "Clubs" && activeNav === "Sports") {
-                    returnToPreviousSection()
-                  } else {
-                    navigateToSection(item)
-                  }
+                  navigateToSection(item)
                   setMobileNav(false)
                 }}
                 className={`flex w-full items-center gap-3 rounded-xl px-4 py-3 text-sm font-semibold ${
@@ -2733,7 +2728,9 @@ export default function Dashboard({
                   ([initials, name, description, category, color]) => (
                     <AppButton
                       key={name}
-                      onClick={() => setSelectedClub(name)}
+                      onClick={() =>
+                        goToDashboardPath(subsectionPath("Clubs", name))
+                      }
                       className="group flex flex-col rounded-2xl border border-line bg-panel p-5 text-left shadow-sm hover:-translate-y-0.5 hover:border-brand/30 hover:shadow-md"
                     >
                       <div className="flex items-start justify-between gap-4">
@@ -2852,7 +2849,7 @@ export default function Dashboard({
                     key={title}
                     onClick={() => {
                       setQuery("")
-                      setSelectedBeyond(title as BeyondSelection)
+                      goToDashboardPath(subsectionPath("Beyond Campus", title))
                     }}
                     className={`group rounded-2xl border border-line bg-panel p-5 text-left shadow-sm hover:border-brand focus-visible:outline-2 focus-visible:outline-brand ${
                       title === "Other" && !beyondCount(title) ? "hidden" : ""
@@ -2889,7 +2886,7 @@ export default function Dashboard({
                   <div className="mb-6 flex items-start justify-between gap-3">
                     <div className="flex min-w-0 flex-1 items-start gap-3">
                       <AppButton
-                        onClick={() => setSelectedFinderGroup(null)}
+                        onClick={() => navigateToSection("Group Finder")}
                         label="Back to Group Finder"
                         className="grid size-10 shrink-0 place-items-center rounded-xl border border-line bg-panel text-muted hover:border-brand hover:text-brand"
                       >
@@ -3217,7 +3214,7 @@ export default function Dashboard({
                             {description}
                           </p>
                           <AppButton
-                            onClick={() => void openFinderGroup(name)}
+                            onClick={() => openFinderGroup(name)}
                             className="mt-5 flex w-full items-center justify-center gap-2 rounded-xl bg-surface py-3 text-xs font-bold text-ink hover:bg-brand hover:text-white"
                           >
                             Open group <Icon name="arrow" className="size-4" />
@@ -3319,10 +3316,7 @@ export default function Dashboard({
                           <Icon name="bookmark" className="size-4" /> Remove
                         </AppButton>
                         <AppButton
-                          onClick={() => {
-                            setActiveNav("Group Finder")
-                            void openFinderGroup(subgroup.parentGroup)
-                          }}
+                          onClick={() => openFinderGroup(subgroup.parentGroup)}
                           className="flex flex-1 items-center justify-center gap-2 rounded-xl bg-brand px-4 py-3 text-xs font-bold text-white hover:bg-brand-dark"
                         >
                           Open <Icon name="arrow" className="size-4" />

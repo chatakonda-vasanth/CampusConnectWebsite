@@ -36,7 +36,13 @@ type FixtureAuthUser = {
   user_metadata?: Record<string, unknown>
 }
 
-function fixture(enableDaily = false) {
+type PasswordResetError = {
+  status: number
+  code: string
+  message: string
+}
+
+function fixture(enableDaily = false, resetError?: PasswordResetError) {
   const rows = new Map<string, unknown>()
   const loginAttempts = new Map<string, number>()
   const savedPostRows: SavedPostRow[] = []
@@ -303,6 +309,9 @@ function fixture(enableDaily = false) {
   }
   const publicClient = {
     auth: {
+      async resetPasswordForEmail() {
+        return { data: {}, error: resetError ?? null }
+      },
       async signUp({ email }: { email: string }) {
         return { data: { user: { id: "new-student", email } }, error: null }
       },
@@ -390,6 +399,36 @@ function fixture(enableDaily = false) {
     dailyRequests,
   }
 }
+
+test("password reset logs only error status and code without changing the response", async (t) => {
+  const log = t.mock.method(console, "error", () => {})
+  const body = { email: "student@example.test" }
+  const error = {
+    status: 404,
+    code: "user_not_found",
+    message: `Could not reset ${body.email}; token: example-reset-token`,
+  }
+  const failed = await fixture(false, error).request(
+    "POST",
+    "/auth/forgot-password",
+    undefined,
+    body,
+  )
+  const succeeded = await fixture().request(
+    "POST",
+    "/auth/forgot-password",
+    undefined,
+    body,
+  )
+  for (const response of [failed, succeeded]) {
+    assert.equal(response.status, 200)
+    assert.deepEqual(await response.json(), { success: true })
+  }
+  assert.deepEqual(
+    log.mock.calls.map((call) => call.arguments),
+    [[{ status: 404, code: "user_not_found" }]],
+  )
+})
 
 const registrationInput = {
   name: "New Student",

@@ -785,13 +785,14 @@ export function createApp({
         )
       }
       const redirectUrl = String(redirectTo ?? "")
-      await publicClient().auth.resetPasswordForEmail(
+      const { error } = await publicClient().auth.resetPasswordForEmail(
         normalizedEmail,
         redirectUrl.startsWith("https://") ||
           redirectUrl.startsWith("http://localhost")
           ? { redirectTo: redirectUrl }
           : undefined,
       )
+      if (error) console.error({ status: error.status, code: error.code })
       return c.json({ success: true })
     } catch {
       return errorResponse(c, "Unable to request a password reset.", 500)

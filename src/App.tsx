@@ -1,11 +1,13 @@
 import {
   lazy,
   Suspense,
+  useCallback,
   useEffect,
   useRef,
   useState,
   type ReactNode,
 } from "react"
+import { Navigate, useLocation, useNavigate } from "react-router"
 import {
   cancelGroupJoinRequest,
   completePasswordReset,
@@ -37,6 +39,12 @@ import {
   type StudentProfileUpdate,
   type UserProfile,
 } from "./api"
+import {
+  getRecoveryToken,
+  registerPath,
+  resolvePage,
+  signInPath,
+} from "./routes"
 
 const Dashboard = lazy(() => import("./Dashboard"))
 
@@ -702,16 +710,23 @@ const portalDetails: Record<PortalRole, {
 
 function AuthPortal({
   onAuthenticated,
+  studentMode,
   theme,
   onThemeChange,
 }: {
   onAuthenticated: (profile: UserProfile) => void
+  studentMode: "login" | "register"
   theme: Theme
   onThemeChange: (theme: Theme) => void
 }) {
-  const [role, setRole] = useState<PortalRole>("student")
-  const [studentMode, setStudentMode] = useState<"login" | "register">("login")
-  const [registered, setRegistered] = useState(false)
+  const navigate = useNavigate()
+  const location = useLocation()
+  const recoveryToken = getRecoveryToken(location.hash)
+  const [loginRole, setRole] = useState<PortalRole>("student")
+  const role =
+    studentMode === "register" || recoveryToken ? "student" : loginRole
+  const [registrationComplete, setRegistered] = useState(false)
+  const registered = studentMode === "register" && registrationComplete
   const [registrationName, setRegistrationName] = useState("")
   const [registrationRollNumber, setRegistrationRollNumber] = useState("")
   const [registrationSection, setRegistrationSection] = useState("")
@@ -729,13 +744,18 @@ function AuthPortal({
   const [authError, setAuthError] = useState("")
   const [authMessage, setAuthMessage] = useState("")
   const [authSubmitting, setAuthSubmitting] = useState(false)
-  const [recoveryToken, setRecoveryToken] = useState(
-    () =>
-      new URLSearchParams(window.location.hash.slice(1)).get("access_token") ??
-      "",
-  )
   const [recoveryPassword, setRecoveryPassword] = useState("")
   const [recoveryConfirmation, setRecoveryConfirmation] = useState("")
+
+  useEffect(() => {
+    setAuthError("")
+    setPasswordError("")
+    setLoginPassword("")
+    setRegistrationPassword("")
+    setPasswordConfirmation("")
+    setRecoveryPassword("")
+    setRecoveryConfirmation("")
+  }, [location.pathname, recoveryToken])
 
   const selectRole = (nextRole: PortalRole) => {
     setRole(nextRole)
@@ -749,7 +769,8 @@ function AuthPortal({
     setLoginPassword("")
     setShowLoginPassword(false)
     setShowRegistrationPasswords(false)
-    if (nextRole !== "student") setStudentMode("login")
+    if (nextRole !== "student" && studentMode === "register")
+      navigate(signInPath)
   }
 
   const handleSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
@@ -830,12 +851,7 @@ function AuthPortal({
     setAuthSubmitting(true)
     try {
       await completePasswordReset(recoveryToken, recoveryPassword)
-      window.history.replaceState(
-        null,
-        "",
-        window.location.pathname + window.location.search,
-      )
-      setRecoveryToken("")
+      navigate(signInPath, { replace: true })
       setRecoveryPassword("")
       setRecoveryConfirmation("")
       setAuthMessage("Your password has been updated. You can now sign in.")
@@ -1045,7 +1061,7 @@ function AuthPortal({
                 <AppButton
                   onClick={() => {
                     setRegistered(false)
-                    setStudentMode("login")
+                    navigate(signInPath)
                     setLoginIdentifier(registrationEmail)
                   }}
                   className="mt-5 flex w-full items-center justify-center gap-2 rounded-xl bg-brand py-3 text-sm font-bold text-white hover:bg-brand-dark"
@@ -1347,8 +1363,8 @@ function AuthPortal({
                     : "Already registered?"}{" "}
                   <AppButton
                     onClick={() =>
-                      setStudentMode(
-                        studentMode === "login" ? "register" : "login",
+                      navigate(
+                        studentMode === "login" ? registerPath : signInPath,
                       )
                     }
                     className="font-bold text-brand"
@@ -1382,6 +1398,7 @@ function AuthPortal({
 }
 
 export default function App() {
+  const location = useLocation()
   const [profile, setProfile] = useState<UserProfile | null>(null)
   const [sharedPosts, setSharedPosts] = useState<SharedPost[]>([])
   const [postLoadError, setPostLoadError] = useState("")
@@ -1491,7 +1508,15 @@ export default function App() {
     }
   }, [profile, postReloadToken])
 
-  if (restoringSession) {
+  const loadFinderSubgroups = useCallback(
+    (parentGroup: string) =>
+      profile
+        ? getGroupFinderSubgroups<FinderSubgroup>(profile.id, parentGroup)
+        : Promise.resolve([]),
+    [profile?.id],
+  )
+  const recoveryToken = getRecoveryToken(location.hash)
+  if (restoringSession && !recoveryToken) {
     return (
       <div className="grid min-h-screen place-items-center bg-surface text-ink">
         <div className="text-center">
@@ -1506,7 +1531,7 @@ export default function App() {
     )
   }
 
-  if (sessionRestoreError) {
+  if (sessionRestoreError && !recoveryToken) {
     return (
       <div className="grid min-h-screen place-items-center bg-surface px-5 text-ink">
         <div className="max-w-md rounded-3xl border border-line bg-panel p-8 text-center shadow-xl">
@@ -1534,9 +1559,17 @@ export default function App() {
     )
   }
 
+  const page = resolvePage(
+    location.pathname,
+    location.hash,
+    profile?.role,
+    campusClubs.map(([, name]) => name),
+  )
+  if (page.kind === "redirect") return <Navigate to={page.to} replace />
+
   return (
     <div className="theme-motion" data-theme={theme}>
-      {profile ? (
+      {profile && page.kind === "dashboard" ? (
         <Suspense
           fallback={
             <div className="grid min-h-screen place-items-center bg-surface text-sm font-bold text-muted">
@@ -1546,6 +1579,7 @@ export default function App() {
         >
           <Dashboard
             key={profile.id}
+            route={page.route}
             role={profile.role}
             profile={profile}
             postLoadError={postLoadError}
@@ -1595,9 +1629,7 @@ export default function App() {
                 ),
               )
             }}
-            onGetFinderSubgroups={(parentGroup) =>
-              getGroupFinderSubgroups<FinderSubgroup>(profile.id, parentGroup)
-            }
+            onGetFinderSubgroups={loadFinderSubgroups}
             onCreateFinderSubgroup={(input) =>
               createGroupFinderSubgroup<FinderSubgroup>(
                 profile.id,
@@ -1630,6 +1662,7 @@ export default function App() {
         </Suspense>
       ) : (
         <AuthPortal
+          studentMode={page.kind === "auth" ? page.mode : "login"}
           onAuthenticated={setProfile}
           theme={theme}
           onThemeChange={setTheme}
